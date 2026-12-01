@@ -16,6 +16,7 @@ Environment:
 """
 from __future__ import annotations
 
+import json
 import os
 import random
 import re
@@ -569,6 +570,106 @@ def scenario_replay(engine: Engine, engine_evidence: dict[str, Any]) -> list[str
     log.add("# items recorded: " + str(counter(engine, "match_run_item")))
     engine_evidence["recorded"] = recorded
     engine_evidence["identical"] = identical_count
+    # historical snapshots may predate a factor key: absence scores as zero and is
+    # reported in factors.missing_feature_keys instead of raising during replay
+    legacy = candidates(99, 1)[0]
+    legacy["candidate_id"] = "legacy-01"
+    legacy["exposure_count"] = 0
+    legacy["recent_reject_count"] = 0
+    session = factory()
+    try:
+        service = WeightVersionService(session, settings=settings)
+        runs = MatchRunService(session, settings=settings)
+        row = service.create_draft(
+            org_id=ORG, site_id=SITE, actor=ACTOR, code="w-legacy",
+            weights=weights_with(), note="legacy snapshot",
+        )
+        service.activate(version_id=row.id, org_id=ORG, site_id=SITE, actor=ACTOR)
+        legacy_run = runs.create_run(
+            org_id=ORG, site_id=SITE, actor=ACTOR,
+            request={"demand_id": "demand-legacy"}, candidates=[legacy],
+            request_key="legacy-snapshot",
+        )
+        session.commit()
+        legacy_id = legacy_run.id
+        original_snapshot = legacy_run.input_snapshot
+    finally:
+        session.close()
+
+    def strip(sql: str) -> None:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "update match_run set input_snapshot = jsonb_set(input_snapshot, '{candidates}', "
+                    "(select jsonb_agg(" + sql + ") from jsonb_array_elements("
+                    "input_snapshot->'candidates') as elem)) where id = :id"
+                ),
+                {"id": legacy_id},
+            )
+
+    def replay_legacy() -> tuple[Any, ...]:
+        session = factory()
+        try:
+            result = replay_run(session, legacy_id, ORG, SITE)
+            with engine.connect() as conn:
+                row = conn.execute(
+                    text("select input_snapshot, weight_snapshot from match_run where id = :id"),
+                    {"id": legacy_id},
+                ).one()
+            scored = scoring.score_snapshot(
+                row.weight_snapshot["weights"], row.weight_snapshot["penalties"],
+                row.input_snapshot,
+            )
+            return result, scored[0]
+        finally:
+            session.close()
+
+    strip("jsonb_set(elem, '{features}', (elem->'features') - 'semantic')")
+    partial_result, partial = replay_legacy()
+    strip("jsonb_set(elem, '{features}', '{}'::jsonb)")
+    all_result, all_missing = replay_legacy()
+    with engine.begin() as conn:
+        conn.execute(
+            text("update match_run set input_snapshot = cast(:snap as jsonb) where id = :id"),
+            {"snap": json.dumps(original_snapshot), "id": legacy_id},
+        )
+    restored_result, restored = replay_legacy()
+
+    log.add("")
+    log.add("# legacy snapshots: a missing feature key scores as zero and is reported, never raised")
+    log.table(
+        ["snapshot", "replayed", "missing_feature_keys", "raw_score", "identical"],
+        [
+            [
+                "semantic removed",
+                partial["score_text"],
+                ",".join(partial["factors"]["missing_feature_keys"]),
+                partial["factors"]["raw_score"],
+                "false" if not partial_result.identical else "true",
+            ],
+            [
+                "all six removed",
+                all_missing["score_text"],
+                ",".join(all_missing["factors"]["missing_feature_keys"]),
+                all_missing["factors"]["raw_score"],
+                "false" if not all_result.identical else "true",
+            ],
+            [
+                "original restored",
+                restored["score_text"],
+                ",".join(restored["factors"]["missing_feature_keys"]) or "(none)",
+                restored["factors"]["raw_score"],
+                "true" if restored_result.identical else "false",
+            ],
+        ],
+    )
+    log.add("")
+    log.add("# missing key delta: " + partial["score_text"] + " -> " + restored["score_text"])
+    engine_evidence["legacy_missing"] = {
+        "semantic_removed": partial["score_text"],
+        "all_removed": all_missing["score_text"],
+        "restored": restored["score_text"],
+    }
     log.save()
     return log.lines
 
@@ -774,6 +875,17 @@ def scenario_ac_states(
         "20 fictional batches replayed from their own snapshot",
         "20/20 identical=true",
         str(identical) + "/20 identical=true",
+        "docs/checks/replay.log",
+    )
+
+    legacy = evidence.get("legacy_missing", {})
+    row(
+        "AC3",
+        "historical snapshot missing the semantic feature still replays",
+        "score=" + str(legacy.get("semantic_removed")) + ", missing=[semantic]",
+        "score=" + str(legacy.get("semantic_removed"))
+        + ", all_missing=" + str(legacy.get("all_removed"))
+        + ", restored=" + str(legacy.get("restored")),
         "docs/checks/replay.log",
     )
 

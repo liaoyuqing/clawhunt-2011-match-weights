@@ -19,6 +19,10 @@ a large penalty drives the raw value below zero, and a weight set summing to
 
 Candidates are ordered by score descending and, on a tie, by candidate id
 ascending; the position column stores 1..n of that order.
+
+A historical snapshot may predate a factor: a feature key that is absent scores
+as zero and is listed in factors.missing_feature_keys, so a replay of an older
+snapshot never raises and the absence stays visible in the result.
 """
 from __future__ import annotations
 
@@ -36,6 +40,7 @@ from .validation import (
     SnapshotError,
     clamp_score,
     normalise_features,
+    normalise_features_allow_missing,
     normalise_weights,
     to_decimal,
     weights_sum,
@@ -127,7 +132,9 @@ def score_candidate(
     candidate_id = str(candidate.get("candidate_id", "")).strip()
     if not candidate_id:
         raise SnapshotError("candidate without candidate_id")
-    features = normalise_features(candidate.get("features"), candidate_id)
+    features, missing_keys = normalise_features_allow_missing(
+        candidate.get("features"), candidate_id
+    )
     base = ZERO
     contributions: dict[str, str] = {}
     for key in WEIGHT_KEYS:
@@ -145,6 +152,7 @@ def score_candidate(
         "exposure_penalty": dec_text(penalty_e),
         "recent_reject_penalty": dec_text(penalty_r),
         "raw_score": dec_text(raw),
+        "missing_feature_keys": missing_keys,
         "floored_at_zero": floored,
         "capped_at_one": capped,
         "score": format(score, "f"),
@@ -267,6 +275,7 @@ __all__ = [
     "default_penalties",
     "exposure_penalty",
     "normalise_features",
+    "normalise_features_allow_missing",
     "normalise_penalties",
     "normalise_snapshot",
     "normalise_weights",

@@ -224,6 +224,39 @@ def normalise_features(raw: Mapping[str, Any] | None, candidate_id: str) -> dict
     return features
 
 
+def normalise_features_allow_missing(
+    raw: Mapping[str, Any] | None, candidate_id: str
+) -> tuple[dict[str, Decimal], list[str]]:
+    """Validate candidate features but score a missing key as zero.
+
+    Historical run snapshots may predate a factor: replaying one must not raise,
+    so a key that is absent contributes nothing and is returned in the missing
+    list (ordered like WEIGHT_KEYS). Unknown keys, non numeric values and values
+    outside 0..1 are still refused: only absence is tolerated.
+    """
+    if not isinstance(raw, Mapping):
+        raise SnapshotError("candidate " + candidate_id + " has no features object")
+    unknown = sorted(set(raw) - set(WEIGHT_KEYS))
+    if unknown:
+        raise SnapshotError(
+            "candidate " + candidate_id + " has unknown feature(s): " + ", ".join(unknown)
+        )
+    features: dict[str, Decimal] = {}
+    missing: list[str] = []
+    for key in WEIGHT_KEYS:
+        if key not in raw:
+            missing.append(key)
+            features[key] = ZERO
+            continue
+        value = to_decimal(raw[key], "candidate " + candidate_id + " feature " + key)
+        if value < ZERO or value > ONE:
+            raise SnapshotError(
+                "candidate " + candidate_id + " feature " + key
+                + " is outside 0..1: " + format(value, "f")
+            )
+        features[key] = value
+    return features, missing
+
 def clamp_score(value: Decimal) -> tuple[Decimal, bool, bool]:
     """Clamp a raw score to [0, 1] and round half up to six decimals.
 

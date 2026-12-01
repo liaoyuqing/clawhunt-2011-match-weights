@@ -94,6 +94,8 @@ score  = round_half_up(min(1, max(0, raw)), 6)          # 双向钳制 + 定点 
 
 单条明细的 `factors` 里保留了 `base`、六项 `contributions`、两项惩罚值、`raw_score`（钳制前的值）、`floored_at_zero`、`capped_at_one`，以及算法版本号，客服可以直接回答「这个候选为什么排第三」。
 
+新建 run 仍然严格要求六键齐全（缺键 422）；只有 **复现历史快照** 时放宽：某版本之前的快照可能没有后来新增的因子，缺哪个键就按 `0.0` 参与加权（语义是「该因子无数据即无贡献」），并把缺的键按 `WEIGHT_KEYS` 顺序记进该候选 `factors.missing_feature_keys`。六键全缺时得分 `0.000000`、六个键全部列出，不抛异常、不伪造数值。缺失是可审计的事实而不是静默，`tests/test_ac3_replay.py` 三个用例覆盖「缺一键 / 全缺 / 补回后升高 0.180000」，`docs/checks/replay.log` 末尾有对应三行实测。
+
 ## 5. 接口
 
 前缀 `/api/match`。身份与权限来自网关头（S2-IAM 未就绪时的桩）：`X-Actor-Id`、`X-Permissions`（逗号分隔）、`X-Org-Id`、`X-Site-Id`、`X-Request-Id`。缺 `X-Actor-Id` 返回 401；操作者不具备所需权限返回 403，并在 `details.required_permission` 指明缺哪个。

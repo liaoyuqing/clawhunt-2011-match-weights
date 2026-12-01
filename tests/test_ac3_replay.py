@@ -213,3 +213,98 @@ def test_kernel_source_never_casts_to_float(session):
     source = Path(scoring.__file__).read_text(encoding="utf-8")
     assert "float(" not in source
     assert "round(" not in source
+
+def _legacy_run(runs, versions, session, *, code="w-legacy", features=None):
+    make_version(session, code=code, activate=True)
+    candidate = {
+        "candidate_id": "legacy-01",
+        "features": features
+        or {
+            "supply_demand": "0.5",
+            "industry_chain": "0.4",
+            "semantic": "0.9",
+            "market_geo": "0.3",
+            "activity": "0.6",
+            "historical": "0.2",
+        },
+        "exposure_count": 0,
+        "recent_reject_count": 0,
+    }
+    run = runs.create_run(
+        org_id=ORG, site_id=SITE, actor="op-legacy", request={"demand_id": "req-legacy"},
+        candidates=[candidate],
+    )
+    session.commit()
+    return run
+
+
+def _reload_run(tenant, run_id):
+    with tenant.engine.connect() as conn:
+        row = conn.execute(
+            sa.text("select input_snapshot, weight_snapshot from match_run where id = :id"),
+            {"id": run_id},
+        ).one()
+    return row.input_snapshot, row.weight_snapshot
+
+
+def _drop_features(tenant, run_id, drop_sql: str) -> None:
+    with tenant.engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "update match_run set input_snapshot = jsonb_set(input_snapshot, '{candidates}', "
+                "(select jsonb_agg(" + drop_sql + ") from jsonb_array_elements("
+                "input_snapshot->'candidates') as elem)) where id = :id"
+            ),
+            {"id": run_id},
+        )
+
+
+def test_a_legacy_snapshot_missing_one_feature_still_replays(session, runs, versions, tenant):
+    run = _legacy_run(runs, versions, session)
+    recorded = run.items[0].score_text
+    _drop_features(tenant, run.id, "jsonb_set(elem, '{features}', (elem->'features') - 'semantic')")
+    result = fresh_replay(tenant, run.id)
+    assert result.compared == 1
+    snapshot, weights = _reload_run(tenant, run.id)
+    replayed = scoring.score_snapshot(weights["weights"], weights["penalties"], snapshot)
+    expected = (
+        Decimal("0.35") * Decimal("0.5")
+        + Decimal("0.20") * Decimal("0.4")
+        + Decimal("0.20") * Decimal("0")
+        + Decimal("0.10") * Decimal("0.3")
+        + Decimal("0.10") * Decimal("0.6")
+        + Decimal("0.05") * Decimal("0.2")
+    )
+    assert replayed[0]["score_text"] == format(expected, ".6f") == "0.355000"
+    assert replayed[0]["factors"]["missing_feature_keys"] == ["semantic"]
+    assert run.items[0].factors["missing_feature_keys"] == []
+    assert result.identical is False
+    assert [(item.field, item.recorded, item.replayed) for item in result.mismatches] == [
+        ("score", recorded, "0.355000")
+    ]
+
+
+def test_a_legacy_snapshot_missing_every_feature_scores_zero(session, runs, versions, tenant):
+    run = _legacy_run(runs, versions, session, code="w-legacy-all")
+    _drop_features(tenant, run.id, "jsonb_set(elem, '{features}', '{}'::jsonb)")
+    result = fresh_replay(tenant, run.id)
+    assert result.compared == 1
+    snapshot, weights = _reload_run(tenant, run.id)
+    replayed = scoring.score_snapshot(weights["weights"], weights["penalties"], snapshot)
+    assert replayed[0]["score_text"] == "0.000000"
+    assert replayed[0]["factors"]["missing_feature_keys"] == list(scoring.WEIGHT_KEYS)
+    assert Decimal(replayed[0]["factors"]["base"]) == 0
+
+
+def test_restoring_the_missing_feature_raises_the_score(session, runs, versions, tenant):
+    run = _legacy_run(runs, versions, session, code="w-legacy-restore")
+    _drop_features(tenant, run.id, "jsonb_set(elem, '{features}', (elem->'features') - 'semantic')")
+    snapshot, weights = _reload_run(tenant, run.id)
+    without = scoring.score_snapshot(weights["weights"], weights["penalties"], snapshot)[0]
+    _drop_features(tenant, run.id, "jsonb_set(elem, '{features}', (elem->'features') || '{\"semantic\": \"0.9\"}'::jsonb)")
+    snapshot, weights = _reload_run(tenant, run.id)
+    with_key = scoring.score_snapshot(weights["weights"], weights["penalties"], snapshot)[0]
+    assert without["factors"]["missing_feature_keys"] == ["semantic"]
+    assert with_key["factors"]["missing_feature_keys"] == []
+    assert Decimal(with_key["score_text"]) > Decimal(without["score_text"])
+    assert Decimal(with_key["score_text"]) - Decimal(without["score_text"]) == Decimal("0.180000")
