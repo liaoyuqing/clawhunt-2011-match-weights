@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: clawhunt
+      POSTGRES_PASSWORD: clawhunt
+      POSTGRES_DB: clawhunt2011
+    ports:
+      - "55432:5432"
+    volumes:
+      - clawhunt2011_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U clawhunt -d clawhunt2011"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  clawhunt2011_pgdata:

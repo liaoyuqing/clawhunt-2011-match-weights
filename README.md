@@ -20,6 +20,32 @@ python -m uvicorn --factory app.factory:create_app --port 8000
 
 健康检查 `GET /healthz` 返回 `{"status":"ok","algo_version":"match-scoring/1.0.0"}`，算法版本号出现在每一份响应快照里，便于排查「这段得分是哪套规则算出来的」。
 
+### 从零复现（可选容器）
+
+仓库自带 `docker-compose.yml`（`pgvector/pgvector:pg16`，宿主端口 55432，健康检查 `pg_isready`，命名卷持久化）与 `scripts/prepare_db.py`。脚本只用你给的两个连接串，没有 docker 的机器也能指向已有的 PostgreSQL 16：
+
+```bash
+docker compose up -d
+export MATCH_DATABASE_URL='postgresql+psycopg://clawhunt:clawhunt@<host>:55432/clawhunt2011'
+export MATCH_TEST_DATABASE_URL="$MATCH_DATABASE_URL"
+# 本机自测时 <host> 就是本地回环地址；口令里的特殊字符按 URL 规则编码
+python scripts/prepare_db.py
+```
+
+空库实跑输出（脚本先校验两个变量，缺哪个就点名报错；连不上直接抛驱动原文）：
+
+```
+extension vector: ready on clawhunt2011
+extension vector: ready on clawhunt2011
+alembic upgrade head: exit 0
+tables on clawhunt2011
+match_weight_version: 0 rows
+match_run: 0 rows
+match_run_item: 0 rows
+audit_log: 0 rows
+READY
+```
+
 ## 2. 测试
 
 测试**必须**连真 PostgreSQL 16，不允许退化到 SQLite：唯一 active 的保证是部分唯一索引，复现保证依赖 `JSONB` 与 `NUMERIC` 的语义，SQLite 两者都不成立。
@@ -124,7 +150,7 @@ score  = round_half_up(min(1, max(0, raw)), 6)          # 双向钳制 + 定点 
 
 `match_run` 落库时冻结三样东西：`weight_version_id` 外键、完整的 `weight_snapshot`（版本号、六项权重、惩罚参数、`algo_version`）、`input_snapshot`（请求摘要 + 每个候选的特征值与曝光/未采纳计数，全部以十进制字符串保存，JSONB 里没有任何 float）。
 
-`replay(run_id)` 只读：从快照再跑一遍同一个打分函数（打分只有一份实现，run 与 replay 共用，不存在两套逻辑漂移），然后逐条比较 `candidate_id`、`position`、`score_text`：
+`replay(run_id)` 只读：从快照再跑一遍同一个打分函数（打分只有一份实现，run 与 replay 共用，不存在两套逻辑漂移），然后逐条比较 `candidate_id`、`position`、`score_text`。排序是全序：`scored.sort(key=lambda item: (-item["score"], item["candidate_id"]))`，同分按 `candidate_id` 升序，`position` 由这个全序 enumerate 得到，因此复现不依赖数据库返回顺序；指纹 `result_digest` 按 `position:candidate_id:score_text` 逐行拼接：
 
 - 比较用**六位小数文本**而不是浮点近似，`0.350000` 与 `0.350001` 就是不一致；
 - 报出**全部**差异而不是第一个，`mismatches` 里每条带 `field`、`recorded`、`replayed`；
@@ -182,6 +208,8 @@ app/
   seed.py      基线版本 w1（幂等）
 alembic/       迁移（0001 建 4 张表与索引）
 tests/         AC1–AC4 与模型 / 接口 / 审计用例，真 PG16
+scripts/prepare_db.py    空库准备：建 vector 扩展、迁移、打印表清单，末行 READY
+docker-compose.yml       pgvector/pgvector:pg16，映射 55432，健康检查 pg_isready
 tools/make_evidence.py   现场生成 docs/checks/*
 docs/checks/  迁移、复现、并发、权重校验与 AC 状态证据
 ```
