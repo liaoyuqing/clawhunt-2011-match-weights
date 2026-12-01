@@ -173,7 +173,7 @@ X-Principal: <agent_id>.<role>.<issued_at>.<signature>
 
 `match_run` 落库时冻结三样东西：`weight_version_id` 外键、完整的 `weight_snapshot`（版本号、六项权重、惩罚参数、`algo_version`）、`input_snapshot`（请求摘要 + 每个候选的特征值与曝光/未采纳计数，全部以十进制字符串保存，JSONB 里没有任何 float）。
 
-`replay(run_id)` **不产生任何写入**（不新增 `match_run` / `match_run_item` / `audit_log` 行，测试在调用前后比对三张表的行数）：从快照再跑一遍同一个打分函数（打分只有一份实现，run 与 replay 共用，不存在两套逻辑漂移），然后逐条比较 `candidate_id`、`position`、`score_text`。排序是全序：`scored.sort(key=lambda item: (-item["score"], item["candidate_id"]))`，同分按 `candidate_id` 升序，`position` 由这个全序 enumerate 得到，因此复现不依赖数据库返回顺序；指纹 `result_digest` 按 `position:candidate_id:score_text` 逐行拼接：
+`replay(run_id)` **不产生任何写入**（不新增 `match_run` / `match_run_item` / `audit_log` 行，测试在调用前后比对三张表的行数）：从快照再跑一遍同一个打分函数（打分只有一份实现，run 与 replay 共用，不存在两套逻辑漂移），然后逐条比较 `candidate_id`、`position`、`score_text`。排序是全序：`scored.sort(key=lambda item: (-Decimal(item["score_text"]), item["candidate_id"]))`——排序键是已量化到 6 位小数的 `score_text`，隐藏的第 7 位不参与；同分按 `candidate_id` 升序，`position` 由这个全序 enumerate 得到，给定落库的 `score_text` 与 `candidate_id` 任何人都能复算同一份排名与摘要。指纹 `result_digest` 按 `position:candidate_id:score_text` 逐行拼接：
 
 - 比较用**六位小数文本**而不是浮点近似，`0.350000` 与 `0.350001` 就是不一致；
 - 报出**全部**差异而不是第一个，`mismatches` 里每条带 `field`、`recorded`、`replayed`；

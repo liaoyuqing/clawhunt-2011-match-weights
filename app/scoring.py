@@ -233,7 +233,7 @@ def score_snapshot(
                 "factors": factors,
             }
         )
-    scored.sort(key=lambda item: (-item["score"], item["candidate_id"]))
+    scored.sort(key=lambda item: (-Decimal(item["score_text"]), item["candidate_id"]))
     for position, item in enumerate(scored, start=1):
         item["position"] = position
     return scored
