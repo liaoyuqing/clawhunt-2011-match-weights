@@ -1,0 +1,184 @@
+# 匹配权重版本管理与历史推荐复现（S3-MATCH-014）
+
+会员空间平台的匹配权重版本管理服务：运营可以新建、调整、激活匹配权重版本，系统保证**同一租户同一站点永远只有一个生效版本**；每次推荐（`match_run`）冻结当时的权重、惩罚参数、算法版本与完整输入快照，`replay(run_id)` 用这份快照重算，得分与排序必须与历史记录逐位一致；切换生效版本只影响新推荐，**不改写任何历史推荐**。
+
+Python 3.11 + FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16（`pgvector` 可用）。所有数值计算走 `decimal.Decimal`，代码路径里没有一处 `float` 参与打分。
+
+## 1. 运行
+
+```bash
+python -m venv .venv && . .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+# 唯一必须的环境变量：连接串（口令里的特殊字符按 URL 规则编码）
+export MATCH_DATABASE_URL='postgresql+psycopg://<user>:<password>@<host>:<port>/<dbname>'
+
+python -m alembic upgrade head      # 建表：4 张表 + 部分唯一索引
+python -m app.seed                  # 可选：写入基线版本 w1 并激活（幂等）
+python -m uvicorn --factory app.factory:create_app --port 8000
+```
+
+健康检查 `GET /healthz` 返回 `{"status":"ok","algo_version":"match-scoring/1.0.0"}`，算法版本号出现在每一份响应快照里，便于排查「这段得分是哪套规则算出来的」。
+
+## 2. 测试
+
+测试**必须**连真 PostgreSQL 16，不允许退化到 SQLite：唯一 active 的保证是部分唯一索引，复现保证依赖 `JSONB` 与 `NUMERIC` 的语义，SQLite 两者都不成立。
+
+```bash
+export MATCH_TEST_DATABASE_URL='postgresql+psycopg://<user>:<password>@<host>:<port>/<dbname>'
+python -m pytest -p no:asyncio -o addopts= -q
+```
+
+- 每个用例在同一个库里建一个独立 schema（`t_<12 位随机十六进制>`）并 `create_all`，用例结束 `drop schema ... cascade`，用例之间零共享数据，可以并行 debug 单个用例。
+- 并发用例真的开两个线程、两条独立连接，先让两个事务都停在行锁上，再放开，验证「一个成功 + 一个 409，绝无两个 active」。
+- 迁移与复现的完整证据在 `docs/checks/`，由 `python tools/make_evidence.py` 现场生成（不是手写）。
+
+## 3. 数据模型
+
+四张表，都带平台的七个公共列（`id UUID` 主键、`org_id`、`site_id`、`created_at`、`created_by`、`updated_at`、`deleted_at` 软删除）。
+
+| 表 | 用途 | 关键约束 |
+| --- | --- | --- |
+| `match_weight_version` | 权重版本：`code`、`weights` JSONB、`penalties` JSONB、`status`（draft/active/retired）、`activated_at`、`activated_by`、`note` | `unique (org_id, site_id, code)`；`check status in ('draft','active','retired')`；部分唯一索引 `uq_match_weight_version_one_active` |
+| `match_run` | 一次推荐：`weight_version_id`、`algo_version`、`weight_snapshot` JSONB、`input_snapshot` JSONB、`request_key`、`candidate_count` | `weight_version_id` 外键 `ON DELETE RESTRICT`（有历史推荐引用的版本不允许物理删除） |
+| `match_run_item` | 推荐明细：`run_id`、`candidate_id`、`position`、`score NUMERIC(12,6)`、`score_text`、`factors` JSONB | `unique (run_id, candidate_id)`、`unique (run_id, position)` |
+| `audit_log` | 审计：`event`、`actor_id`、`target_type/target_id`、`before`/`after` JSONB、`request_id`、`occurred_at` | 只追加 |
+
+唯一 active 由数据库兜底，不依赖应用层判断：
+
+```sql
+CREATE UNIQUE INDEX uq_match_weight_version_one_active
+    ON match_weight_version (org_id, site_id)
+    WHERE status = 'active';
+```
+
+`status = 'retired'` 的行不参与该索引，所以历史版本可以任意多；两个请求同时激活不同草稿时，后提交的一方会被数据库以 `23505` 拒绝，服务层把它翻译成 409 并把约束名带回响应，前端可以直接提示「刚被别人改过，请刷新」。
+
+## 4. 权重与参数
+
+六项权重对应需求给定的六个因子，初始值与含义：
+
+| 键 | 含义 | 初始值 |
+| --- | --- | --- |
+| `supply_demand` | 供需互补度 | 0.35 |
+| `industry_chain` | 行业与产业链契合 | 0.20 |
+| `semantic` | 语义相似度 | 0.20 |
+| `market_geo` | 市场与地域 | 0.10 |
+| `activity` | 活跃与响应 | 0.10 |
+| `historical` | 历史成效 | 0.05 |
+
+规则：六个键必须齐全，不允许未知键，取值 `[0,1]`，**合计与 1 的绝对误差 ≤ 0.001**（`MATCH_WEIGHT_SUM_TOLERANCE` 可调，默认 `0.001`）才允许激活，否则 422 并在 `details` 里回带 `weights_sum` 与 `tolerance` 两个具体数字。校验发生在创建、修改、激活三处，但**激活是最后一道闸**：草稿可以保存成不合规的中间态用于评审，激活时一定拦。
+
+惩罚项两个，默认参数如下（都可按版本覆盖）：
+
+```json
+{"exposure":      {"enabled": true, "threshold": 3,  "rate": "0.020", "cap": "0.100"},
+ "recent_reject": {"enabled": true, "window_days": 14, "rate": "0.050", "cap": "0.200"}}
+```
+
+打分公式（全部十进制，最后一步定点到 6 位小数、四舍五入）：
+
+```
+base   = Σ weight[i] * feature[i]                       # 六项加权和
+penalty_exposure = min(rate_e * max(0, exposure_count - threshold), cap_e)
+penalty_reject   = min(rate_r * recent_reject_count, cap_r)
+score  = round6(max(0, base - penalty_exposure - penalty_reject))
+```
+
+单条明细的 `factors` 里保留了 `base`、六项 `contributions`、两项惩罚值、是否被 0 截断，以及算法版本号，客服可以直接回答「这个候选为什么排第三」。
+
+## 5. 接口
+
+前缀 `/api/match`。身份与权限来自网关头（S2-IAM 未就绪时的桩）：`X-Actor-Id`、`X-Permissions`（逗号分隔）、`X-Org-Id`、`X-Site-Id`、`X-Request-Id`。缺 `X-Actor-Id` 返回 401；操作者不具备所需权限返回 403，并在 `details.required_permission` 指明缺哪个。
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/api/match/weight-versions` | `match.weight.write` | 新建草稿，201 |
+| GET | `/api/match/weight-versions` | `match.weight.read` | 列表，支持 `status`/`limit`/`offset` |
+| GET | `/api/match/weight-versions/{id}` | `match.weight.read` | 详情 |
+| PATCH | `/api/match/weight-versions/{id}` | `match.weight.write` | **仅草稿**可改，非草稿 409 |
+| DELETE | `/api/match/weight-versions/{id}` | `match.weight.write` | 仅草稿软删除，204；非草稿 409 |
+| POST | `/api/match/weight-versions/{id}/activate` | `match.weight.activate` | 仅运营主管；权重和不合规 422 |
+| POST | `/api/match/runs` | `match.run.execute` | 执行一次推荐并落库，201 |
+| GET | `/api/match/runs/{id}` | `match.run.read` | 读历史推荐 |
+| POST | `/api/match/runs/{id}/replay` | `match.run.read` | 用当时的快照重算并比对 |
+
+所有行级操作都带 `org_id`/`site_id` 过滤，跨租户读一律 404（不泄露存在性）。
+
+激活的语义细节：
+
+- 幂等：目标版本已经是 active，返回 `changed: false`，不写审计、不动其它行；
+- 原子：同一事务里先把当前 active 行改成 `retired`，再置目标为 `active`，任何一步失败整笔回滚，旧版本仍是 active（不存在「中间无 active」的窗口）；
+- 已 retired 的版本不能再激活，需要克隆成新草稿（有意为之：历史推荐引用着那个行，状态回滚会让审计读起来自相矛盾）。
+
+## 6. 复现（replay）
+
+`match_run` 落库时冻结三样东西：`weight_version_id` 外键、完整的 `weight_snapshot`（版本号、六项权重、惩罚参数、`algo_version`）、`input_snapshot`（请求摘要 + 每个候选的特征值与曝光/未采纳计数，全部以十进制字符串保存，JSONB 里没有任何 float）。
+
+`replay(run_id)` 只读：从快照再跑一遍同一个打分函数（打分只有一份实现，run 与 replay 共用，不存在两套逻辑漂移），然后逐条比较 `candidate_id`、`position`、`score_text`：
+
+- 比较用**六位小数文本**而不是浮点近似，`0.350000` 与 `0.350001` 就是不一致；
+- 报出**全部**差异而不是第一个，`mismatches` 里每条带 `field`、`recorded`、`replayed`；
+- 返回 `recorded_digest` 与 `replayed_digest` 两个 sha256，相等即整份结果一致，适合放进发布流水线做回归判定；
+- 记录里的 `algo_version` 与当前实现不一致时拒绝重算并返回 409（诚实报错，不假装复现成功）；
+- 从不写库：连续 replay 一千次，`match_run`/`match_run_item` 的行数与 `updated_at` 不变。
+
+## 7. 切换版本不改写历史
+
+历史推荐的得分来自 `match_run_item`，而那一行只在创建 run 时写入一次；切换 active 只更新 `match_weight_version.status`。因此：
+
+1. 旧 run 的 `score_text` 与 `position` 不变（测试断言逐行相等，含 `updated_at`）；
+2. 旧 run 的 `weight_snapshot.version_code` 仍指向它当时用的版本，即便那个版本已经 retired；
+3. 切换后再 replay 旧 run，仍然 `identical: true`（因为 replay 读的是 run 自己的快照，不是「当前 active 版本」）；
+4. 切换后的**新** run 用新权重，与旧 run 的得分不同，但两者各自都能复现。
+
+## 8. 对接点（S2-AUDIT 桩）
+
+审计通过 `app/audit.py` 的 `AuditPort` 协议注入，默认实现 `DbAuditSink` 写本地 `audit_log` 表；`MATCH_AUDIT_SINK=null` 可切到 `NullAuditSink`（测试与压测用）。S2-AUDIT 就绪后只需替换 `build_sink()` 的返回实现，事件载荷已经是最终形态：
+
+```python
+{"event": "match.weight_version.activated",
+ "actor_id": "op-1001", "org_id": "...", "site_id": "...",
+ "target_type": "match_weight_version", "target_id": "<uuid>",
+ "before": {"active": {...旧版本快照...}},
+ "after":  {"active": {...新版本快照...}, "retired": {"id": "...", "code": "w1"}},
+ "request_id": "..."}
+```
+
+事件名：`match.weight_version.created` / `.updated` / `.deleted` / `.activated`、`match.run.created`。审计载荷里的权重一律是十进制字符串，下游不会因为 JSON 浮点丢精度。
+
+## 9. 环境变量
+
+| 变量 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `MATCH_DATABASE_URL` | 是 | — | 运行库连接串（仅接受 PostgreSQL） |
+| `MATCH_TEST_DATABASE_URL` | 测试必填 | — | pytest 用的库，每用例建独立 schema |
+| `MATCH_WEIGHT_SUM_TOLERANCE` | 否 | `0.001` | 权重和允许误差 |
+| `MATCH_AUDIT_SINK` | 否 | `db` | `db` 或 `null` |
+
+配置与密钥只从环境变量读，仓库里没有任何连接串或口令；`alembic.ini` 的 `sqlalchemy.url` 留空，由 `MATCH_DATABASE_URL` 在运行时注入。
+
+## 10. 目录
+
+```
+app/
+  models.py    四张表与全部约束（部分唯一索引、外键、唯一键）
+  scoring.py   打分内核：十进制权重、惩罚、快照规范化、digest；run 与 replay 共用
+  service.py   WeightVersionService / MatchRunService（草稿、激活、软删、执行）
+  replay.py    replay_run：只读重算 + 逐条比对
+  api.py       FastAPI 路由、权限、错误映射
+  auth.py      网关头 -> Principal 的桩
+  audit.py     AuditPort + DbAuditSink / NullAuditSink
+  seed.py      基线版本 w1（幂等）
+alembic/       迁移（0001 建 4 张表与索引）
+tests/         AC1–AC4 与模型 / 接口 / 审计用例，真 PG16
+tools/make_evidence.py   现场生成 docs/checks/*
+docs/checks/  迁移、复现、并发、权重校验与 AC 状态证据
+```
+
+## 11. 边界与未覆盖
+
+- S2-IAM / S2-AUDIT 是桩：网关头未校验签名，审计落本地表——两处都是单点替换，接口形态已按目标形态设计。
+- `replay` 只支持同一 `algo_version` 内的重算；跨算法版本的历史需要保留旧版内核（当前按 409 拒绝，不做静默降级）。
+- 权重版本的「克隆成新草稿」接口不在本单范围，当前用 POST 新建 + 手工填参数达成。
+- 列表接口未做游标分页，按 `limit`/`offset`，量级（百级版本）足够。
