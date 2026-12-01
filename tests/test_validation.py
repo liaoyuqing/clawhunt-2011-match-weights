@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 
 from app import scoring
+from app.config import ROLE_MATCH_ADMIN
 from app.errors import ValidationFailure
 from tests.conftest import ORG, SITE, headers, make_version, weights_json
 
@@ -195,7 +196,7 @@ def test_database_refuses_a_non_object_weight_payload(tenant):
 def test_api_answers_422_without_writing_a_row(client, session):
     payload = {"code": "w-api", "weights": weights_json(semantic="-0.2")}
     response = client.post(
-        "/api/match/weight-versions", json=payload, headers=headers("match.weight.write")
+        "/api/match/weight-versions", json=payload, headers=headers(ROLE_MATCH_ADMIN)
     )
     assert response.status_code == 422
     assert "weights.semantic must be between 0 and 1" in response.text

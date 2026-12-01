@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 
 from . import scoring
 from .api import router
-from .config import Settings, settings_from_env
+from .config import Settings, settings_from_env, validate_identity_settings
 from .db import make_engine, make_session_factory, url_from_env
 from .errors import ServiceError
 
@@ -19,7 +19,7 @@ APP_VERSION = "1.0.0"
 
 
 def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
-    resolved = settings or settings_from_env()
+    resolved = validate_identity_settings(settings or settings_from_env())
     app = FastAPI(title=APP_TITLE, version=APP_VERSION)
     if engine is None:
         engine = make_engine(url_from_env())

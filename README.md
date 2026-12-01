@@ -10,8 +10,10 @@ Python 3.11 + FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16（`pgvector` 可�
 python -m venv .venv && . .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
-# 唯一必须的环境变量：连接串（口令里的特殊字符按 URL 规则编码）
+# 必须的环境变量：连接串（口令里的特殊字符按 URL 规则编码）与身份签名密钥
 export MATCH_DATABASE_URL='postgresql+psycopg://<user>:<password>@<host>:<port>/<dbname>'
+export MATCH_IDENTITY_SIGNING_KEY='<与签发方共享的密钥>'
+export MATCH_IDENTITY_CLOCK_TOLERANCE_SECONDS=60
 
 python -m alembic upgrade head      # 建表：4 张表 + 部分唯一索引
 python -m app.seed                  # 可选：写入基线版本 w1 并激活（幂等）
@@ -124,7 +126,7 @@ score  = round_half_up(min(1, max(0, raw)), 6)          # 双向钳制 + 定点 
 
 ## 5. 接口
 
-前缀 `/api/match`。身份与权限来自网关头（S2-IAM 未就绪时的桩）：`X-Actor-Id`、`X-Permissions`（逗号分隔）、`X-Org-Id`、`X-Site-Id`、`X-Request-Id`。缺 `X-Actor-Id` 返回 401；操作者不具备所需权限返回 403，并在 `details.required_permission` 指明缺哪个。
+前缀 `/api/match`。身份是一个签名头 `X-Principal: <agent_id>.<role>.<issued_at>.<signature>`，租户由 `X-Org-Id`/`X-Site-Id` 指定，详见下面的「身份与租户边界」。缺签名、签名不符或时间戳越窗返回 401；角色不具备所需权限返回 403 并在 `details.required_permission` 指明缺哪个；旧式的明文头一律 403。
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
@@ -138,7 +140,28 @@ score  = round_half_up(min(1, max(0, raw)), 6)          # 双向钳制 + 定点 
 | GET | `/api/match/runs/{id}` | `match.run.read` | 读历史推荐 |
 | POST | `/api/match/runs/{id}/replay` | `match.run.read` | 用当时的快照重算并比对 |
 
-所有行级操作都带 `org_id`/`site_id` 过滤，跨租户读一律 404（不泄露存在性）。
+所有行级操作都带 `org_id`/`site_id` 过滤，跨租户读写一律 404（不泄露存在性），且写不生效。
+
+### 身份与租户边界
+
+S2-IAM 的正式签名体系还没接入，本单用一把进程级共享密钥做 HMAC 签名替代；接线固定在一个函数里（`app/identity.py` 的 `verify_principal`），S2-IAM 就绪后只需把这一处换成 introspection 调用。
+
+调用方每次请求必须带：
+
+```
+X-Principal: <agent_id>.<role>.<issued_at>.<signature>
+```
+
+其中 `signature = HMAC_SHA256(MATCH_IDENTITY_SIGNING_KEY, "agent_id|role|issued_at")` 的十六进制串。校验规则：
+
+- 用 `hmac.compare_digest` 比较，避免计时侧信道；签名缺失、格式不对或对不上返回 401 `missing_identity` / `invalid_identity`；
+- `issued_at` 与服务端时钟的偏差必须 ≤ `MATCH_IDENTITY_CLOCK_TOLERANCE_SECONDS`（1–300 秒），越窗返回 401 `expired_identity` 并回带 `clock_skew_seconds` 与 `tolerance_seconds`；
+- `role` 在签名消息里，改成别的角色签名立即失效；权限集合由 `app/config.py` 的角色表查得，**请求头无法自报权限**；
+- 两个角色：`ops_supervisor` 可激活与读写权重版本，`match_admin` 可建改草稿、执行推荐、复现；跨角色操作 403 并回带 `required_permission`；
+- 旧头 `X-Actor-Id`/`X-Permissions`/`X-Role`/`X-Roles` 出现即 403 `legacy_identity_header`；
+- 密钥与容差都是**必填、无默认值**：缺失或容差越界，进程拒绝启动（`ConfigError`）；运行中密钥被删除或与启动值不一致，一律 503 `identity_unavailable`，绝不退回匿名路径。
+
+租户仍由 `X-Org-Id`/`X-Site-Id` 指定并随签名主体同请求携带；所有行级读写按这两个值过滤。跨租户写（PATCH / activate / DELETE）统一 404，目标行保持原样：`tests/test_tenancy.py` 在操作前后对 `status`、`weights`、`penalties`、`note`、`activated_at`、`updated_at` 做整行快照比对。密钥只从环境变量读，仓库里没有任何密钥字面量。
 
 激活的语义细节：
 
@@ -150,13 +173,13 @@ score  = round_half_up(min(1, max(0, raw)), 6)          # 双向钳制 + 定点 
 
 `match_run` 落库时冻结三样东西：`weight_version_id` 外键、完整的 `weight_snapshot`（版本号、六项权重、惩罚参数、`algo_version`）、`input_snapshot`（请求摘要 + 每个候选的特征值与曝光/未采纳计数，全部以十进制字符串保存，JSONB 里没有任何 float）。
 
-`replay(run_id)` 只读：从快照再跑一遍同一个打分函数（打分只有一份实现，run 与 replay 共用，不存在两套逻辑漂移），然后逐条比较 `candidate_id`、`position`、`score_text`。排序是全序：`scored.sort(key=lambda item: (-item["score"], item["candidate_id"]))`，同分按 `candidate_id` 升序，`position` 由这个全序 enumerate 得到，因此复现不依赖数据库返回顺序；指纹 `result_digest` 按 `position:candidate_id:score_text` 逐行拼接：
+`replay(run_id)` **不产生任何写入**（不新增 `match_run` / `match_run_item` / `audit_log` 行，测试在调用前后比对三张表的行数）：从快照再跑一遍同一个打分函数（打分只有一份实现，run 与 replay 共用，不存在两套逻辑漂移），然后逐条比较 `candidate_id`、`position`、`score_text`。排序是全序：`scored.sort(key=lambda item: (-item["score"], item["candidate_id"]))`，同分按 `candidate_id` 升序，`position` 由这个全序 enumerate 得到，因此复现不依赖数据库返回顺序；指纹 `result_digest` 按 `position:candidate_id:score_text` 逐行拼接：
 
 - 比较用**六位小数文本**而不是浮点近似，`0.350000` 与 `0.350001` 就是不一致；
 - 报出**全部**差异而不是第一个，`mismatches` 里每条带 `field`、`recorded`、`replayed`；
 - 返回 `recorded_digest` 与 `replayed_digest` 两个 sha256，相等即整份结果一致，适合放进发布流水线做回归判定；
-- 记录里的 `algo_version` 与当前实现不一致时拒绝重算并返回 409（诚实报错，不假装复现成功）；
-- 从不写库：连续 replay 一千次，`match_run`/`match_run_item` 的行数与 `updated_at` 不变。
+- 有两道前置校验：记录里的 `algo_version` 与当前实现不一致返回 409（诚实报错，不假装复现成功）；快照缺特征键默认返回 422，只有显式 `allow_missing_features=true` 才降级重算并在报告里标注 `relaxed`；
+- 无副作用：连续 replay 一千次，`match_run`/`match_run_item`/`audit_log` 的行数与 `updated_at` 都不变。
 
 ## 7. 切换版本不改写历史
 
@@ -190,6 +213,8 @@ score  = round_half_up(min(1, max(0, raw)), 6)          # 双向钳制 + 定点 
 | `MATCH_TEST_DATABASE_URL` | 测试必填 | — | pytest 用的库，每用例建独立 schema |
 | `MATCH_WEIGHT_SUM_TOLERANCE` | 否 | `0.001` | 权重和允许误差 |
 | `MATCH_AUDIT_SINK` | 否 | `db` | `db` 或 `null` |
+| `MATCH_IDENTITY_SIGNING_KEY` | 是 | — | 校验 `X-Principal` 的共享密钥；缺失则拒绝启动 |
+| `MATCH_IDENTITY_CLOCK_TOLERANCE_SECONDS` | 是 | — | 时间戳允许偏差，1–300 秒；缺失或越界拒绝启动 |
 
 配置与密钥只从环境变量读，仓库里没有任何连接串或口令；`alembic.ini` 的 `sqlalchemy.url` 留空，由 `MATCH_DATABASE_URL` 在运行时注入。
 
@@ -201,9 +226,10 @@ app/
   validation.py 输入校验唯一源：六键权重、0..1 区间、Decimal 求和、惩罚参数、特征向量、得分钳制
   scoring.py   打分内核：十进制权重、惩罚、快照规范化、digest；run 与 replay 共用
   service.py   WeightVersionService / MatchRunService（草稿、激活、软删、执行）
-  replay.py    replay_run：只读重算 + 逐条比对
+  replay.py    replay_run：零写入重算 + 逐条比对
   api.py       FastAPI 路由、权限、错误映射
-  auth.py      网关头 -> Principal 的桩
+  identity.py  X-Principal 校验：HMAC-SHA256、时钟窗、角色白名单、旧头拒绝
+  auth.py      Principal 与权限闸（角色表在 config.py）
   audit.py     AuditPort + DbAuditSink / NullAuditSink
   seed.py      基线版本 w1（幂等）
 alembic/       迁移（0001 建 4 张表与索引）
@@ -216,7 +242,7 @@ docs/checks/  迁移、复现、并发、权重校验与 AC 状态证据
 
 ## 11. 边界与未覆盖
 
-- S2-IAM / S2-AUDIT 是桩：网关头未校验签名，审计落本地表——两处都是单点替换，接口形态已按目标形态设计。
+- S2-IAM / S2-AUDIT 未正式接入：身份用共享密钥 HMAC 签名代替（密钥必填、缺失拒启动，运行中缺失返回 503），审计落本地表——两处都是单点替换。
 - `replay` 只支持同一 `algo_version` 内的重算；跨算法版本的历史需要保留旧版内核（当前按 409 拒绝，不做静默降级）。
 - 权重版本的「克隆成新草稿」接口不在本单范围，当前用 POST 新建 + 手工填参数达成。
 - 列表接口未做游标分页，按 `limit`/`offset`，量级（百级版本）足够。

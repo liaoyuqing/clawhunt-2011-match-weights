@@ -17,6 +17,17 @@ TEST_DATABASE_URL_VAR = "MATCH_TEST_DATABASE_URL"
 TOLERANCE_VAR = "MATCH_WEIGHT_SUM_TOLERANCE"
 AUDIT_SINK_VAR = "MATCH_AUDIT_SINK"
 
+#: Signed caller identity. The key is mandatory: a match service that starts
+#: without one could authenticate nobody, so it refuses to start instead.
+IDENTITY_SIGNING_KEY_VAR = "MATCH_IDENTITY_SIGNING_KEY"
+IDENTITY_CLOCK_TOLERANCE_VAR = "MATCH_IDENTITY_CLOCK_TOLERANCE_SECONDS"
+IDENTITY_PRINCIPAL_HEADER = "X-Principal"
+IDENTITY_MIN_TOLERANCE_SECONDS = 1
+IDENTITY_MAX_TOLERANCE_SECONDS = 300
+
+#: Headers from the pre signature integration. They are refused, never trusted.
+LEGACY_IDENTITY_HEADERS = ("X-Actor-Id", "X-Permissions", "X-Role", "X-Roles")
+
 #: Requirement text: the sum of the six weights must reach 1 with an error of at
 #: most 0.001 on either side.
 DEFAULT_SUM_TOLERANCE = Decimal("0.001")
@@ -27,11 +38,36 @@ WEIGHT_ACTIVATE_PERMISSION = "match.weight.activate"
 RUN_EXECUTE_PERMISSION = "match.run.execute"
 RUN_READ_PERMISSION = "match.run.read"
 
-#: Integration points owned by other tickets. They are stubs here and are
-#: documented in README so the wiring is a one line swap when they land.
+#: S2-IAM will own the role catalogue. Until it lands these two roles are the
+#: whole catalogue, and the permission sets are fixed here rather than supplied
+#: by the caller: a request can never widen its own authority.
+ROLE_OPS_SUPERVISOR = "ops_supervisor"
+ROLE_MATCH_ADMIN = "match_admin"
+ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
+    ROLE_OPS_SUPERVISOR: frozenset(
+        {
+            WEIGHT_WRITE_PERMISSION,
+            WEIGHT_READ_PERMISSION,
+            WEIGHT_ACTIVATE_PERMISSION,
+            RUN_READ_PERMISSION,
+        }
+    ),
+    ROLE_MATCH_ADMIN: frozenset(
+        {
+            WEIGHT_WRITE_PERMISSION,
+            WEIGHT_READ_PERMISSION,
+            RUN_EXECUTE_PERMISSION,
+            RUN_READ_PERMISSION,
+        }
+    ),
+}
+
+#: Integration points owned by other tickets.
 S2_AUDIT_ENDPOINT_VAR = "S2_AUDIT_ENDPOINT"
-S2_IAM_HEADER_ACTOR = "X-Actor-Id"
-S2_IAM_HEADER_PERMISSIONS = "X-Permissions"
+
+
+class ConfigError(RuntimeError):
+    """The process cannot run with the configuration it was given."""
 
 
 @dataclass(frozen=True)
@@ -42,6 +78,46 @@ class Settings:
     audit_sink: str = "db"
     max_page_size: int = 200
     default_page_size: int = 50
+    identity_signing_key: str | None = None
+    identity_clock_tolerance: int | None = None
+
+
+def validate_identity_settings(settings: Settings) -> Settings:
+    """Refuse a start up that cannot verify anybody.
+
+    Both values are mandatory and neither has a default: a guessed clock
+    tolerance silently widens the replay window, and an absent key would make
+    every request unauthenticated. Called by the factory and by the env loader.
+    """
+    key = (settings.identity_signing_key or "").strip()
+    if not key:
+        raise ConfigError(
+            IDENTITY_SIGNING_KEY_VAR
+            + " is required: set it to the shared secret that signs callers"
+        )
+    tolerance = settings.identity_clock_tolerance
+    if tolerance is None:
+        raise ConfigError(
+            IDENTITY_CLOCK_TOLERANCE_VAR
+            + " is required: set it to the accepted clock skew in seconds ("
+            + str(IDENTITY_MIN_TOLERANCE_SECONDS)
+            + "-"
+            + str(IDENTITY_MAX_TOLERANCE_SECONDS)
+            + ")"
+        )
+    if isinstance(tolerance, bool) or not isinstance(tolerance, int):
+        raise ConfigError(IDENTITY_CLOCK_TOLERANCE_VAR + " must be an integer number of seconds")
+    if not IDENTITY_MIN_TOLERANCE_SECONDS <= tolerance <= IDENTITY_MAX_TOLERANCE_SECONDS:
+        raise ConfigError(
+            IDENTITY_CLOCK_TOLERANCE_VAR
+            + " must be between "
+            + str(IDENTITY_MIN_TOLERANCE_SECONDS)
+            + " and "
+            + str(IDENTITY_MAX_TOLERANCE_SECONDS)
+            + " seconds, got "
+            + str(tolerance)
+        )
+    return settings
 
 
 def settings_from_env(environ: Mapping[str, str] | None = None) -> Settings:
@@ -52,8 +128,25 @@ def settings_from_env(environ: Mapping[str, str] | None = None) -> Settings:
     if raw_tolerance:
         tolerance = Decimal(raw_tolerance)
         if tolerance < 0:
-            raise RuntimeError(TOLERANCE_VAR + " must not be negative")
+            raise ConfigError(TOLERANCE_VAR + " must not be negative")
     sink = (env.get(AUDIT_SINK_VAR) or "db").strip().lower()
     if sink not in {"db", "null"}:
-        raise RuntimeError(AUDIT_SINK_VAR + " must be db or null")
-    return Settings(sum_tolerance=tolerance, audit_sink=sink)
+        raise ConfigError(AUDIT_SINK_VAR + " must be db or null")
+    raw_key = (env.get(IDENTITY_SIGNING_KEY_VAR) or "").strip()
+    raw_clock = (env.get(IDENTITY_CLOCK_TOLERANCE_VAR) or "").strip()
+    clock: int | None = None
+    if raw_clock:
+        try:
+            clock = int(raw_clock)
+        except ValueError as exc:
+            raise ConfigError(
+                IDENTITY_CLOCK_TOLERANCE_VAR + " must be an integer number of seconds"
+            ) from exc
+    return validate_identity_settings(
+        Settings(
+            sum_tolerance=tolerance,
+            audit_sink=sink,
+            identity_signing_key=raw_key or None,
+            identity_clock_tolerance=clock,
+        )
+    )

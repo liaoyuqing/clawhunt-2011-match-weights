@@ -9,6 +9,7 @@ import pytest
 import sqlalchemy as sa
 
 from app import scoring
+from app.config import ROLE_MATCH_ADMIN
 from app.errors import ConflictError, MissingFeatureError, NotFoundError
 from app.models import MatchRun, MatchRunItem
 from app.replay import replay_run
@@ -21,7 +22,9 @@ from tests.conftest import (
     make_version,
 )
 
-RUNNER = headers("match.run.execute", "match.run.read")
+def runner_headers():
+    # Signed per call so a long suite cannot outlive the clock window.
+    return headers(ROLE_MATCH_ADMIN)
 
 BATCH_COUNT = 20
 BATCH_SIZE = 12
@@ -347,10 +350,10 @@ def test_the_api_fails_closed_and_relaxes_only_on_demand(session, runs, versions
     run = _legacy_run(runs, versions, session, code="w-legacy-api")
     _drop_features(tenant, run.id, "jsonb_set(elem, '{features}', '{}'::jsonb)")
     url = "/api/match/runs/" + str(run.id) + "/replay"
-    refused = client.post(url, headers=RUNNER)
+    refused = client.post(url, headers=runner_headers())
     assert refused.status_code == 422, refused.text
     assert refused.json()["details"]["missing_feature_keys"] == list(scoring.WEIGHT_KEYS)
-    relaxed = client.post(url, json={"allow_missing_features": True}, headers=RUNNER)
+    relaxed = client.post(url, json={"allow_missing_features": True}, headers=runner_headers())
     assert relaxed.status_code == 200, relaxed.text
     body = relaxed.json()
     assert body["relaxed"] is True

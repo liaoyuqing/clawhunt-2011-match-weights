@@ -23,9 +23,16 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import scoring
-from app.config import TEST_DATABASE_URL_VAR, Settings
+from app.config import (
+    IDENTITY_CLOCK_TOLERANCE_VAR,
+    IDENTITY_SIGNING_KEY_VAR,
+    ROLE_MATCH_ADMIN,
+    TEST_DATABASE_URL_VAR,
+    Settings,
+)
 from app.db import normalise_url
 from app.factory import create_app
+from app.identity import signature_for
 from app.models import Base
 from app.service import MatchRunService, WeightVersionService
 
@@ -33,13 +40,16 @@ ORG = "org-demo"
 SITE = "site-demo"
 NOW = datetime(2026, 12, 2, 9, 0, tzinfo=timezone.utc)
 
-ALL_PERMISSIONS = (
-    "match.weight.write",
-    "match.weight.read",
-    "match.weight.activate",
-    "match.run.execute",
-    "match.run.read",
-)
+TEST_SIGNING_KEY = "test-signing-key-for-the-2011-suite"
+TEST_CLOCK_TOLERANCE = 60
+
+
+def signed_settings() -> Settings:
+    """Settings the HTTP tests start the app with: key present, window fixed."""
+    return Settings(
+        identity_signing_key=TEST_SIGNING_KEY,
+        identity_clock_tolerance=TEST_CLOCK_TOLERANCE,
+    )
 
 
 def database_url() -> str:
@@ -119,10 +129,14 @@ def runs(tenant: Tenant, session: Session, versions: WeightVersionService) -> Ma
 
 
 @pytest.fixture()
-def client(tenant: Tenant):
+def client(tenant: Tenant, monkeypatch: pytest.MonkeyPatch):
     from fastapi.testclient import TestClient
 
-    return TestClient(create_app(settings=Settings(), engine=tenant.engine))
+    # The key is re-read per request, exactly as in production: without this
+    # the app would (correctly) answer 503 for every call.
+    monkeypatch.setenv(IDENTITY_SIGNING_KEY_VAR, TEST_SIGNING_KEY)
+    monkeypatch.setenv(IDENTITY_CLOCK_TOLERANCE_VAR, str(TEST_CLOCK_TOLERANCE))
+    return TestClient(create_app(settings=signed_settings(), engine=tenant.engine))
 
 
 def fresh_replay(
@@ -134,8 +148,8 @@ def fresh_replay(
 ):
     """Replay through a brand new session, closed afterwards.
 
-    Replay is a read only operation that must work from a separate connection, the
-    way the operations console calls it; the session is always closed so a leaked
+    Replay writes nothing, but it must work from a separate connection, the way
+    the operations console calls it; the session is always closed so a leaked
     transaction can never block the schema teardown.
     """
     from app.replay import replay_run
@@ -150,16 +164,39 @@ def fresh_replay(
         session.close()
 
 
+def principal_header(
+    role: str = ROLE_MATCH_ADMIN,
+    *,
+    agent: str = "op-1001",
+    issued_at: int | None = None,
+    key: str = TEST_SIGNING_KEY,
+    signature: str | None = None,
+) -> str:
+    """Build one X-Principal value; signature=None signs it correctly."""
+    moment = int(datetime.now(tz=timezone.utc).timestamp()) if issued_at is None else issued_at
+    token = signature if signature is not None else signature_for(key, agent, role, moment)
+    return agent + "." + role + "." + str(moment) + "." + token
+
+
 def headers(
-    *permissions: str,
-    actor: str = "op-1001",
+    role: str = ROLE_MATCH_ADMIN,
+    *,
+    agent: str = "op-1001",
     org: str = ORG,
     site: str = SITE,
     request_id: str | None = None,
+    issued_at: int | None = None,
+    key: str = TEST_SIGNING_KEY,
+    signature: str | None = None,
+    principal: str | None = None,
 ) -> dict[str, str]:
+    """A signed caller scoped to one tenant."""
     values = {
-        "X-Actor-Id": actor,
-        "X-Permissions": ",".join(permissions),
+        "X-Principal": principal
+        if principal is not None
+        else principal_header(
+            role, agent=agent, issued_at=issued_at, key=key, signature=signature
+        ),
         "X-Org-Id": org,
         "X-Site-Id": site,
     }

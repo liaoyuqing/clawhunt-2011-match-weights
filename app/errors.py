@@ -55,6 +55,47 @@ class ValidationFailure(ServiceError):
     code = "invalid_configuration"
 
 
+class ServiceUnavailableError(ServiceError):
+    status_code = 503
+    code = "service_unavailable"
+
+
+class MissingIdentityError(UnauthorizedError):
+    """No signed identity header: unauthenticated, never anonymous."""
+
+    code = "missing_identity"
+
+
+class InvalidIdentityError(UnauthorizedError):
+    """The header is malformed, or its signature does not match its claims."""
+
+    code = "invalid_identity"
+
+
+class ExpiredIdentityError(UnauthorizedError):
+    """The signature is well formed but its timestamp is outside the window."""
+
+    code = "expired_identity"
+
+
+class LegacyIdentityHeaderError(ForbiddenError):
+    """A pre signature header was presented. Refused outright."""
+
+    code = "legacy_identity_header"
+
+
+class UnknownRoleError(ForbiddenError):
+    """The signature is valid but names a role outside the catalogue."""
+
+    code = "unknown_role"
+
+
+class IdentityUnavailableError(ServiceUnavailableError):
+    """The signing key vanished or drifted after start up. Fail closed."""
+
+    code = "identity_unavailable"
+
+
 class MissingFeatureError(ValidationFailure):
     """A snapshot lacks one or more feature keys.
 

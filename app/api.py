@@ -9,11 +9,11 @@ from __future__ import annotations
 import uuid
 from typing import Annotated, Any, Iterator
 
-from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
-from . import config, scoring
-from .auth import Principal, principal_from_headers, require
+from . import config, identity, scoring
+from .auth import Principal, require
 from .errors import NotFoundError, ValidationFailure
 from .models import MatchRun, MatchWeightVersion
 from .replay import replay_run
@@ -46,19 +46,10 @@ def db_session(request: Request) -> Iterator[Session]:
         session.close()
 
 
-def principal(
-    x_actor_id: Annotated[str | None, Header(alias=config.S2_IAM_HEADER_ACTOR)] = None,
-    x_permissions: Annotated[str | None, Header(alias=config.S2_IAM_HEADER_PERMISSIONS)] = None,
-    x_org_id: Annotated[str | None, Header(alias="X-Org-Id")] = None,
-    x_site_id: Annotated[str | None, Header(alias="X-Site-Id")] = None,
-    x_request_id: Annotated[str | None, Header(alias="X-Request-Id")] = None,
-) -> Principal:
-    return principal_from_headers(
-        actor_id=x_actor_id,
-        permissions=x_permissions,
-        org_id=x_org_id,
-        site_id=x_site_id,
-        request_id=x_request_id,
+def principal(request: Request) -> Principal:
+    """Verify the signed caller and pin the request to its tenant."""
+    return identity.principal_from_request(
+        request.headers, settings=_settings(request)
     )
 
 

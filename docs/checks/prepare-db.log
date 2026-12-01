@@ -1,0 +1,13 @@
+# $ env MATCH_DATABASE_URL=<app database> MATCH_TEST_DATABASE_URL=<scratch database> python scripts/prepare_db.py
+# exit code: 0
+# both databases were created empty by the harness; pgvector 0.8.7 available on the server
+
+extension vector: ready on clawhunt2011g
+extension vector: ready on clawhunt2011g_ev
+alembic upgrade head: exit 0
+tables on clawhunt2011g
+match_weight_version: 0 rows
+match_run: 0 rows
+match_run_item: 0 rows
+audit_log: 0 rows
+READY
