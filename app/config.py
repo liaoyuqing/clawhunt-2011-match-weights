@@ -20,6 +20,9 @@ AUDIT_SINK_VAR = "MATCH_AUDIT_SINK"
 #: Signed caller identity. The key is mandatory: a match service that starts
 #: without one could authenticate nobody, so it refuses to start instead.
 IDENTITY_SIGNING_KEY_VAR = "MATCH_IDENTITY_SIGNING_KEY"
+IDENTITY_KEY_ID_VAR = "MATCH_IDENTITY_KEY_ID"
+IDENTITY_PREVIOUS_KEY_VAR = "MATCH_IDENTITY_PREVIOUS_KEY"
+IDENTITY_PREVIOUS_KEY_ID_VAR = "MATCH_IDENTITY_PREVIOUS_KEY_ID"
 IDENTITY_CLOCK_TOLERANCE_VAR = "MATCH_IDENTITY_CLOCK_TOLERANCE_SECONDS"
 IDENTITY_PRINCIPAL_HEADER = "X-Principal"
 IDENTITY_MIN_TOLERANCE_SECONDS = 1
@@ -79,6 +82,9 @@ class Settings:
     max_page_size: int = 200
     default_page_size: int = 50
     identity_signing_key: str | None = None
+    identity_key_id: str | None = None
+    identity_previous_key: str | None = None
+    identity_previous_key_id: str | None = None
     identity_clock_tolerance: int | None = None
 
 
@@ -94,6 +100,32 @@ def validate_identity_settings(settings: Settings) -> Settings:
         raise ConfigError(
             IDENTITY_SIGNING_KEY_VAR
             + " is required: set it to the shared secret that signs callers"
+        )
+    key_id = (settings.identity_key_id or "").strip()
+    if not key_id:
+        raise ConfigError(
+            IDENTITY_KEY_ID_VAR
+            + " is required: set it to the identifier carried in X-Principal"
+        )
+    previous_key = (settings.identity_previous_key or "").strip()
+    previous_key_id = (settings.identity_previous_key_id or "").strip()
+    if previous_key and not previous_key_id:
+        raise ConfigError(
+            IDENTITY_PREVIOUS_KEY_ID_VAR
+            + " is required when "
+            + IDENTITY_PREVIOUS_KEY_VAR
+            + " is set"
+        )
+    if previous_key_id and not previous_key:
+        raise ConfigError(
+            IDENTITY_PREVIOUS_KEY_VAR
+            + " is required when "
+            + IDENTITY_PREVIOUS_KEY_ID_VAR
+            + " is set"
+        )
+    if previous_key_id and previous_key_id == key_id:
+        raise ConfigError(
+            IDENTITY_PREVIOUS_KEY_ID_VAR + " must differ from " + IDENTITY_KEY_ID_VAR
         )
     tolerance = settings.identity_clock_tolerance
     if tolerance is None:
@@ -133,6 +165,9 @@ def settings_from_env(environ: Mapping[str, str] | None = None) -> Settings:
     if sink not in {"db", "null"}:
         raise ConfigError(AUDIT_SINK_VAR + " must be db or null")
     raw_key = (env.get(IDENTITY_SIGNING_KEY_VAR) or "").strip()
+    raw_key_id = (env.get(IDENTITY_KEY_ID_VAR) or "").strip()
+    raw_previous_key = (env.get(IDENTITY_PREVIOUS_KEY_VAR) or "").strip()
+    raw_previous_key_id = (env.get(IDENTITY_PREVIOUS_KEY_ID_VAR) or "").strip()
     raw_clock = (env.get(IDENTITY_CLOCK_TOLERANCE_VAR) or "").strip()
     clock: int | None = None
     if raw_clock:
@@ -147,6 +182,9 @@ def settings_from_env(environ: Mapping[str, str] | None = None) -> Settings:
             sum_tolerance=tolerance,
             audit_sink=sink,
             identity_signing_key=raw_key or None,
+            identity_key_id=raw_key_id or None,
+            identity_previous_key=raw_previous_key or None,
+            identity_previous_key_id=raw_previous_key_id or None,
             identity_clock_tolerance=clock,
         )
     )

@@ -13,11 +13,21 @@ pip install -r requirements.txt
 # 必须的环境变量：连接串（口令里的特殊字符按 URL 规则编码）与身份签名密钥
 export MATCH_DATABASE_URL='postgresql+psycopg://<user>:<password>@<host>:<port>/<dbname>'
 export MATCH_IDENTITY_SIGNING_KEY='<与签发方共享的密钥>'
+export MATCH_IDENTITY_KEY_ID='k-2026-12'
 export MATCH_IDENTITY_CLOCK_TOLERANCE_SECONDS=60
 
 python -m alembic upgrade head      # 建表：4 张表 + 部分唯一索引
 python -m app.seed                  # 可选：写入基线版本 w1 并激活（幂等）
 python -m uvicorn --factory app.factory:create_app --port 8000
+```
+
+轮换签名密钥时把当前值挪到上一个槽位，再装新值（无需停机）：
+
+```bash
+export MATCH_IDENTITY_PREVIOUS_KEY="$MATCH_IDENTITY_SIGNING_KEY"
+export MATCH_IDENTITY_PREVIOUS_KEY_ID="$MATCH_IDENTITY_KEY_ID"
+export MATCH_IDENTITY_SIGNING_KEY='<新密钥>'
+export MATCH_IDENTITY_KEY_ID='k-2027-01'
 ```
 
 健康检查 `GET /healthz` 返回 `{"status":"ok","algo_version":"match-scoring/1.0.0"}`，算法版本号出现在每一份响应快照里，便于排查「这段得分是哪套规则算出来的」。
@@ -126,7 +136,7 @@ score  = round_half_up(min(1, max(0, raw)), 6)          # 双向钳制 + 定点 
 
 ## 5. 接口
 
-前缀 `/api/match`。身份是一个签名头 `X-Principal: <agent_id>.<role>.<issued_at>.<signature>`，租户由 `X-Org-Id`/`X-Site-Id` 指定，详见下面的「身份与租户边界」。缺签名、签名不符或时间戳越窗返回 401；角色不具备所需权限返回 403 并在 `details.required_permission` 指明缺哪个；旧式的明文头一律 403。
+前缀 `/api/match`。身份是一个签名头 `X-Principal: <agent_id>.<role>.<issued_at>.<key_id>.<signature>`，租户由 `X-Org-Id`/`X-Site-Id` 指定，详见下面的「身份与租户边界」。缺签名、签名不符、key_id 不认识或时间戳越窗返回 401；角色不具备所需权限返回 403 并在 `details.required_permission` 指明缺哪个；旧式的明文头一律 403。
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
@@ -144,22 +154,28 @@ score  = round_half_up(min(1, max(0, raw)), 6)          # 双向钳制 + 定点 
 
 ### 身份与租户边界
 
-S2-IAM 的正式签名体系还没接入，本单用一把进程级共享密钥做 HMAC 签名替代；接线固定在一个函数里（`app/identity.py` 的 `verify_principal`），S2-IAM 就绪后只需把这一处换成 introspection 调用。
+S2-IAM 的正式签名体系还没接入，本单用共享密钥做 HMAC 签名替代；接线固定在一个函数里（`app/identity.py` 的 `verify_principal`），S2-IAM 就绪后只需把这一处换成服务方签发的非对称签名或 introspection 调用。
+
+**为什么是现在这个形状**：对称 HMAC 不引入新的基础设施（不依赖 S2-IAM 的 JWKS 端点、不新增网络往返），在本单范围内足以把「请求头自报身份」堵死。它防的是伪造身份头、改写角色提权、越权写别人的租户；它不防密钥泄露——拿到共享密钥的人可以签发任意角色，所以密钥必须与签发方一起保管、只在受控环境注入。为此加了两个具体机制：
+
+- **`kid`**：`X-Principal` 的第 4 段是密钥标识，签名消息是 `agent_id|role|issued_at|key_id`，换密钥时旧 token 不会因为「话不同」而莫名通过/失败；不认识的 `kid` 一律 401 `invalid_identity`（`details.key_id` 回带）。
+- **双密钥窗口**：`MATCH_IDENTITY_SIGNING_KEY`/`MATCH_IDENTITY_KEY_ID` 是当前密钥，`MATCH_IDENTITY_PREVIOUS_KEY`/`MATCH_IDENTITY_PREVIOUS_KEY_ID` 是上一把；两把都接受，窗口仍受时钟容差约束，超窗即 401 `expired_identity`。轮换从「换密钥即全站 503」变成「窗口内平滑切换，窗口结束自然淘汰」。
 
 调用方每次请求必须带：
 
 ```
-X-Principal: <agent_id>.<role>.<issued_at>.<signature>
+X-Principal: <agent_id>.<role>.<issued_at>.<key_id>.<signature>
 ```
 
-其中 `signature = HMAC_SHA256(MATCH_IDENTITY_SIGNING_KEY, "agent_id|role|issued_at")` 的十六进制串。校验规则：
+其中 `signature = HMAC_SHA256(key_for(key_id), "agent_id|role|issued_at|key_id")` 的十六进制串。校验规则：
 
 - 用 `hmac.compare_digest` 比较，避免计时侧信道；签名缺失、格式不对或对不上返回 401 `missing_identity` / `invalid_identity`；
 - `issued_at` 与服务端时钟的偏差必须 ≤ `MATCH_IDENTITY_CLOCK_TOLERANCE_SECONDS`（1–300 秒），越窗返回 401 `expired_identity` 并回带 `clock_skew_seconds` 与 `tolerance_seconds`；
 - `role` 在签名消息里，改成别的角色签名立即失效；权限集合由 `app/config.py` 的角色表查得，**请求头无法自报权限**；
 - 两个角色：`ops_supervisor` 可激活与读写权重版本，`match_admin` 可建改草稿、执行推荐、复现；跨角色操作 403 并回带 `required_permission`；
 - 旧头 `X-Actor-Id`/`X-Permissions`/`X-Role`/`X-Roles` 出现即 403 `legacy_identity_header`；
-- 密钥与容差都是**必填、无默认值**：缺失或容差越界，进程拒绝启动（`ConfigError`）；运行中密钥被删除或与启动值不一致，一律 503 `identity_unavailable`，绝不退回匿名路径。
+- 密钥、`key_id` 与容差都是**必填、无默认值**：缺失、`key_id` 重复或容差越界，进程拒绝启动（`ConfigError`）；运行中密钥/ `key_id` 被删除或与启动值不一致，一律 503 `identity_unavailable`，绝不退回匿名路径；
+- 上一个密钥可省略；一旦设置，其 `key_id` 必填且必须与当前不同，运行中改动同样 503。窗口结束（清空两个 `PREVIOUS_*` 变量并重启）后旧 token 立即失效。
 
 租户仍由 `X-Org-Id`/`X-Site-Id` 指定并随签名主体同请求携带；所有行级读写按这两个值过滤。跨租户写（PATCH / activate / DELETE）统一 404，目标行保持原样：`tests/test_tenancy.py` 在操作前后对 `status`、`weights`、`penalties`、`note`、`activated_at`、`updated_at` 做整行快照比对。密钥只从环境变量读，仓库里没有任何密钥字面量。
 
@@ -214,6 +230,9 @@ X-Principal: <agent_id>.<role>.<issued_at>.<signature>
 | `MATCH_WEIGHT_SUM_TOLERANCE` | 否 | `0.001` | 权重和允许误差 |
 | `MATCH_AUDIT_SINK` | 否 | `db` | `db` 或 `null` |
 | `MATCH_IDENTITY_SIGNING_KEY` | 是 | — | 校验 `X-Principal` 的共享密钥；缺失则拒绝启动 |
+| `MATCH_IDENTITY_KEY_ID` | 是 | — | 当前密钥标识，出现在 `X-Principal` 第 4 段；缺失拒绝启动 |
+| `MATCH_IDENTITY_PREVIOUS_KEY` | 否 | — | 轮换窗口内仍接受的上一把密钥 |
+| `MATCH_IDENTITY_PREVIOUS_KEY_ID` | 有上一把密钥时必填 | — | 上一把密钥的标识，必须与当前不同 |
 | `MATCH_IDENTITY_CLOCK_TOLERANCE_SECONDS` | 是 | — | 时间戳允许偏差，1–300 秒；缺失或越界拒绝启动 |
 
 配置与密钥只从环境变量读，仓库里没有任何连接串或口令；`alembic.ini` 的 `sqlalchemy.url` 留空，由 `MATCH_DATABASE_URL` 在运行时注入。
@@ -236,9 +255,19 @@ alembic/       迁移（0001 建 4 张表与索引）
 tests/         AC1–AC4 与模型 / 接口 / 审计用例，真 PG16
 scripts/prepare_db.py    空库准备：建 vector 扩展、迁移、打印表清单，末行 READY
 docker-compose.yml       pgvector/pgvector:pg16，映射 55432，健康检查 pg_isready
-tools/make_evidence.py   现场生成 docs/checks/*
+tools/make_evidence.py   一条命令按固定顺序重生成 docs/checks/*（见下节）
 docs/checks/  迁移、复现、并发、权重校验与 AC 状态证据
 ```
+
+### 重新生成证据（无需人工步骤）
+
+`tools/` 全部入库（`git ls-files tools` 可见），只有 `make_evidence.py` 一个脚本；它自己解析 `--all` / `--only` / `--skip-pytest`，按固定顺序跑 pytest、Alembic 往返、权重表、并发、20 批 replay 与 AC 状态表，产物直接落 `docs/checks/`，全程不联网、不读手写数字：
+
+```bash
+python tools/make_evidence.py --all
+```
+
+末行输出为 `done: 6 logs regenerated in docs/checks (pytest, alembic, weights, concurrency, replay, ac)`；`prepare-db.log` 由 `scripts/prepare_db.py` 在空库上生成（末行 `READY`）。
 
 ## 11. 边界与未覆盖
 

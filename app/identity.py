@@ -3,12 +3,16 @@
 The platform's IAM service is another ticket. Until it lands, a caller proves
 who it is with one header:
 
-    X-Principal: <agent_id>.<role>.<issued_at>.<signature>
+    X-Principal: <agent_id>.<role>.<issued_at>.<key_id>.<signature>
 
 where the signature is the hex HMAC-SHA256 of the string
-"agent_id|role|issued_at" under the process wide shared secret read from
-MATCH_IDENTITY_SIGNING_KEY. The header is verified with hmac.compare_digest, so
-a partial match reveals nothing, and its timestamp must sit inside
+"agent_id|role|issued_at|key_id" under the key named by key_id in the live key
+ring: MATCH_IDENTITY_SIGNING_KEY (current) plus the optional
+MATCH_IDENTITY_PREVIOUS_KEY. Rotation therefore moves the current value into
+the previous slot and installs a new current value; callers that still present
+the previous key id keep working until the rotation window ends, and any other
+key id is refused. The header is verified with hmac.compare_digest, so a partial
+match reveals nothing, and its timestamp must sit inside
 +/-MATCH_IDENTITY_CLOCK_TOLERANCE_SECONDS of the server clock.
 
 Two properties matter for this ticket:
@@ -42,7 +46,7 @@ from .errors import (
     UnknownRoleError,
 )
 
-PART_COUNT = 4
+PART_COUNT = 5
 
 
 @dataclass(frozen=True)
@@ -52,12 +56,15 @@ class SignedIdentity:
     agent_id: str
     role: str
     issued_at: int
+    key_id: str
     signature: str
 
 
-def signature_for(key: str, agent_id: str, role: str, issued_at: int) -> str:
-    """Hex HMAC-SHA256 over "agent_id|role|issued_at"."""
-    message = "|".join((agent_id, role, str(issued_at)))
+def signature_for(
+    key: str, agent_id: str, role: str, issued_at: int, key_id: str
+) -> str:
+    """Hex HMAC-SHA256 over "agent_id|role|issued_at|key_id"."""
+    message = "|".join((agent_id, role, str(issued_at), key_id))
     return hmac.new(
         key.encode("utf-8"), message.encode("utf-8"), hashlib.sha256
     ).hexdigest()
@@ -73,6 +80,37 @@ def signing_key_now(settings: config.Settings) -> str:
             signing_key_configured=bool(current),
         )
     return current
+
+
+def key_ring(settings: config.Settings) -> dict[str, str]:
+    """Live key ring: current key id plus the optional previous one.
+
+    Read per request, like the signed timestamps: a process that was started
+    with one key must not keep accepting it after the operator rotates it, and
+    a process whose current key vanished answers 503 rather than trusting the
+    previous one.
+    """
+    current = signing_key_now(settings)
+    current_id = (settings.identity_key_id or "").strip()
+    live_id = (os.environ.get(config.IDENTITY_KEY_ID_VAR) or "").strip()
+    if not current_id or live_id != current_id:
+        raise IdentityUnavailableError(
+            "the identity key id is unavailable; refusing to authenticate",
+            key_id_configured=bool(live_id),
+        )
+    ring = {current_id: current}
+    previous_key = (settings.identity_previous_key or "").strip()
+    previous_id = (settings.identity_previous_key_id or "").strip()
+    live_previous_key = (os.environ.get(config.IDENTITY_PREVIOUS_KEY_VAR) or "").strip()
+    live_previous_id = (os.environ.get(config.IDENTITY_PREVIOUS_KEY_ID_VAR) or "").strip()
+    if previous_key:
+        if live_previous_key != previous_key or live_previous_id != previous_id:
+            raise IdentityUnavailableError(
+                "the previous identity key changed while running; refusing to authenticate",
+                previous_key_configured=bool(live_previous_key),
+            )
+        ring[previous_id] = previous_key
+    return ring
 
 
 def reject_legacy_headers(headers: Mapping[str, str]) -> None:
@@ -98,12 +136,12 @@ def verify_principal(
             "missing signed identity header " + config.IDENTITY_PRINCIPAL_HEADER
         )
     parts = value.split(".")
-    if len(parts) != PART_COUNT or not parts[0] or not parts[1]:
+    if len(parts) != PART_COUNT or not parts[0] or not parts[1] or not parts[3]:
         raise InvalidIdentityError(
             config.IDENTITY_PRINCIPAL_HEADER
-            + " must be <agent_id>.<role>.<issued_at>.<signature>"
+            + " must be <agent_id>.<role>.<issued_at>.<key_id>.<signature>"
         )
-    agent_id, role, raw_issued_at, signature = parts
+    agent_id, role, raw_issued_at, key_id, signature = parts
     if "|" in agent_id or "|" in role:
         raise InvalidIdentityError("identity claims must not contain the field separator")
     try:
@@ -123,8 +161,13 @@ def verify_principal(
             clock_skew_seconds=skew,
             tolerance_seconds=tolerance,
         )
-    key = signing_key_now(settings)
-    expected = signature_for(key, agent_id, role, issued_at)
+    ring = key_ring(settings)
+    key = ring.get(key_id)
+    if key is None:
+        raise InvalidIdentityError(
+            "unknown identity key id", key_id=key_id, known_key_ids=sorted(ring)
+        )
+    expected = signature_for(key, agent_id, role, issued_at, key_id)
     # Compare bytes: a non ASCII signature must answer 401, not raise TypeError.
     if not hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
         raise InvalidIdentityError("identity signature does not match its claims")
@@ -135,7 +178,7 @@ def verify_principal(
             allowed_roles=sorted(config.ROLE_PERMISSIONS),
         )
     return SignedIdentity(
-        agent_id=agent_id, role=role, issued_at=issued_at, signature=signature
+        agent_id=agent_id, role=role, issued_at=issued_at, key_id=key_id, signature=signature
     )
 
 

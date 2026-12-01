@@ -5,8 +5,9 @@ transcript, the Alembic upgrade/downgrade transcript, the twenty replay batches,
 the concurrent activation race, the weight validation table and the per
 acceptance criterion state dump. Nothing in docs/checks is typed by hand.
 
-    python tools/make_evidence.py                 # everything
-    python tools/make_evidence.py --skip-pytest   # reuse an earlier transcript
+    python tools/make_evidence.py --all             # every log, in a fixed order
+    python tools/make_evidence.py --only replay,ac  # a subset, same order
+    python tools/make_evidence.py --skip-pytest     # reuse an earlier transcript
 
 Environment:
     MATCH_TEST_DATABASE_URL  server used by the test suite (schemas are created
@@ -987,10 +988,49 @@ def scenario_ac_states(
     return log.lines
 
 # ---------------------------------------------------------------- main
+STEPS: list[tuple[str, str, str]] = [
+    ("pytest", "pytest.log", "full test suite transcript"),
+    ("alembic", "alembic-upgrade.log", "upgrade / downgrade round trip"),
+    ("weights", "weights.log", "weight, penalty and feature validation table"),
+    ("concurrency", "concurrency.log", "two supervisors racing to activate"),
+    ("replay", "replay.log", "twenty historical batches replayed"),
+    ("ac", "ac-states.log", "per criterion state table"),
+]
+
+
+def parse_args(argv: Sequence[str]) -> list[str]:
+    """Pick the steps to run; order is always the STEPS order."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Regenerate docs/checks from a real PostgreSQL 16 server."
+    )
+    parser.add_argument(
+        "--all", action="store_true", help="every log below (default when no selector is given)"
+    )
+    parser.add_argument(
+        "--only", default="", help="comma separated subset of: " + ",".join(s[0] for s in STEPS)
+    )
+    parser.add_argument(
+        "--skip-pytest", action="store_true", help="reuse the pytest transcript already on disk"
+    )
+    args = parser.parse_args(list(argv))
+    chosen = [name for name, _log, _what in STEPS]
+    if args.only:
+        wanted = [part.strip() for part in args.only.split(",") if part.strip()]
+        unknown = [part for part in wanted if part not in chosen]
+        if unknown:
+            parser.error("unknown step(s): " + ", ".join(unknown))
+        chosen = [name for name in chosen if name in wanted]
+    if args.skip_pytest:
+        chosen = [name for name in chosen if name != "pytest"]
+    return chosen
+
+
 def main(argv: Sequence[str]) -> int:
     CHECKS.mkdir(parents=True, exist_ok=True)
-    only = [part.strip() for part in argv[argv.index("--only") + 1].split(",")] if "--only" in argv else []
-    skip_pytest = "--skip-pytest" in argv
+    steps = parse_args(argv)
+    only = steps
 
     test_url = normalise_url(os.environ["MATCH_TEST_DATABASE_URL"])
     evidence_name = os.environ.get("MATCH_EVIDENCE_DB", "clawhunt2011_ev")
@@ -1005,13 +1045,16 @@ def main(argv: Sequence[str]) -> int:
     print("project: " + str(ROOT))
     print("test server: " + test_url.split("@")[-1])
     print("evidence server: " + evidence_url.split("@")[-1])
+    for name, log_name, what in STEPS:
+        if name in steps:
+            print("  " + name.ljust(12) + "-> docs/checks/" + log_name.ljust(20) + "  " + what)
 
-    if not skip_pytest and (not only or "pytest" in only):
+    if "pytest" in steps:
         run_pytest(env)
 
     ensure_database(evidence_url, evidence_name)
     env["MATCH_DATABASE_URL"] = evidence_url
-    if not only or "alembic" in only:
+    if "alembic" in steps:
         run_alembic(env, evidence_url)
 
     engine = make_engine(evidence_url)
@@ -1032,13 +1075,13 @@ def main(argv: Sequence[str]) -> int:
                 if re.match(r"^\d+ (passed|failed)", stripped):
                     pytest_tail = stripped
                     break
-        if not only or "weights" in only:
+        if "weights" in steps:
             scenario_weights(engine)
-        if not only or "concurrency" in only:
+        if "concurrency" in steps:
             race = scenario_concurrency(engine)
-        if not only or "replay" in only:
+        if "replay" in steps:
             scenario_replay(engine, evidence)
-        if not only or "ac" in only:
+        if "ac" in steps:
             scenario_ac_states(engine, evidence, race, pytest_tail)
     finally:
         engine.dispose()
@@ -1046,6 +1089,7 @@ def main(argv: Sequence[str]) -> int:
     print("evidence bundle: " + str(CHECKS))
     for path in sorted(CHECKS.iterdir()):
         print("  " + path.name + " " + str(path.stat().st_size) + " bytes")
+    print("done: " + str(len(steps)) + " logs regenerated in docs/checks (" + ", ".join(steps) + ")")
     return 0
 
 

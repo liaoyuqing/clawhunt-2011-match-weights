@@ -25,6 +25,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from app import scoring
 from app.config import (
     IDENTITY_CLOCK_TOLERANCE_VAR,
+    IDENTITY_KEY_ID_VAR,
+    IDENTITY_PREVIOUS_KEY_ID_VAR,
+    IDENTITY_PREVIOUS_KEY_VAR,
     IDENTITY_SIGNING_KEY_VAR,
     ROLE_MATCH_ADMIN,
     TEST_DATABASE_URL_VAR,
@@ -41,6 +44,9 @@ SITE = "site-demo"
 NOW = datetime(2026, 12, 2, 9, 0, tzinfo=timezone.utc)
 
 TEST_SIGNING_KEY = "test-signing-key-for-the-2011-suite"
+TEST_KEY_ID = "k-2011-current"
+TEST_PREVIOUS_KEY = "test-previous-key-for-the-2011-suite"
+TEST_PREVIOUS_KEY_ID = "k-2011-previous"
 TEST_CLOCK_TOLERANCE = 60
 
 
@@ -48,6 +54,7 @@ def signed_settings() -> Settings:
     """Settings the HTTP tests start the app with: key present, window fixed."""
     return Settings(
         identity_signing_key=TEST_SIGNING_KEY,
+        identity_key_id=TEST_KEY_ID,
         identity_clock_tolerance=TEST_CLOCK_TOLERANCE,
     )
 
@@ -135,6 +142,9 @@ def client(tenant: Tenant, monkeypatch: pytest.MonkeyPatch):
     # The key is re-read per request, exactly as in production: without this
     # the app would (correctly) answer 503 for every call.
     monkeypatch.setenv(IDENTITY_SIGNING_KEY_VAR, TEST_SIGNING_KEY)
+    monkeypatch.setenv(IDENTITY_KEY_ID_VAR, TEST_KEY_ID)
+    monkeypatch.delenv(IDENTITY_PREVIOUS_KEY_VAR, raising=False)
+    monkeypatch.delenv(IDENTITY_PREVIOUS_KEY_ID_VAR, raising=False)
     monkeypatch.setenv(IDENTITY_CLOCK_TOLERANCE_VAR, str(TEST_CLOCK_TOLERANCE))
     return TestClient(create_app(settings=signed_settings(), engine=tenant.engine))
 
@@ -170,12 +180,17 @@ def principal_header(
     agent: str = "op-1001",
     issued_at: int | None = None,
     key: str = TEST_SIGNING_KEY,
+    key_id: str = TEST_KEY_ID,
     signature: str | None = None,
 ) -> str:
     """Build one X-Principal value; signature=None signs it correctly."""
     moment = int(datetime.now(tz=timezone.utc).timestamp()) if issued_at is None else issued_at
-    token = signature if signature is not None else signature_for(key, agent, role, moment)
-    return agent + "." + role + "." + str(moment) + "." + token
+    token = (
+        signature
+        if signature is not None
+        else signature_for(key, agent, role, moment, key_id)
+    )
+    return agent + "." + role + "." + str(moment) + "." + key_id + "." + token
 
 
 def headers(
@@ -187,6 +202,7 @@ def headers(
     request_id: str | None = None,
     issued_at: int | None = None,
     key: str = TEST_SIGNING_KEY,
+    key_id: str = TEST_KEY_ID,
     signature: str | None = None,
     principal: str | None = None,
 ) -> dict[str, str]:
@@ -195,7 +211,12 @@ def headers(
         "X-Principal": principal
         if principal is not None
         else principal_header(
-            role, agent=agent, issued_at=issued_at, key=key, signature=signature
+            role,
+            agent=agent,
+            issued_at=issued_at,
+            key=key,
+            key_id=key_id,
+            signature=signature,
         ),
         "X-Org-Id": org,
         "X-Site-Id": site,
