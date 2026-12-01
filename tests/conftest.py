@@ -125,7 +125,13 @@ def client(tenant: Tenant):
     return TestClient(create_app(settings=Settings(), engine=tenant.engine))
 
 
-def fresh_replay(tenant: Tenant, run_id: Any, org: str = ORG, site: str = SITE):
+def fresh_replay(
+    tenant: Tenant,
+    run_id: Any,
+    org: str = ORG,
+    site: str = SITE,
+    allow_missing_features: bool = False,
+):
     """Replay through a brand new session, closed afterwards.
 
     Replay is a read only operation that must work from a separate connection, the
@@ -136,7 +142,10 @@ def fresh_replay(tenant: Tenant, run_id: Any, org: str = ORG, site: str = SITE):
 
     session = tenant.session()
     try:
-        return replay_run(session, run_id, org, site)
+        return replay_run(
+            session, run_id, org, site,
+            allow_missing_features=allow_missing_features,
+        )
     finally:
         session.close()
 

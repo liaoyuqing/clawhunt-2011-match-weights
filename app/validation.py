@@ -25,6 +25,8 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Mapping
 
+from .errors import MissingFeatureError
+
 #: The six factors the requirement names, in their canonical order.
 WEIGHT_KEYS: tuple[str, ...] = (
     "supply_demand",
@@ -225,14 +227,18 @@ def normalise_features(raw: Mapping[str, Any] | None, candidate_id: str) -> dict
 
 
 def normalise_features_allow_missing(
-    raw: Mapping[str, Any] | None, candidate_id: str
+    raw: Mapping[str, Any] | None, candidate_id: str, allow_missing: bool = False
 ) -> tuple[dict[str, Decimal], list[str]]:
-    """Validate candidate features but score a missing key as zero.
+    """Validate candidate features, failing closed on a missing key.
 
-    Historical run snapshots may predate a factor: replaying one must not raise,
-    so a key that is absent contributes nothing and is returned in the missing
-    list (ordered like WEIGHT_KEYS). Unknown keys, non numeric values and values
-    outside 0..1 are still refused: only absence is tolerated.
+    A snapshot that lacks a factor means the stored data drifted or was
+    corrupted; silently scoring it as zero would change what the historical
+    recommendation means. So a missing key raises MissingFeatureError (mapped to
+    422 with the offending keys in details) unless the caller explicitly passes
+    allow_missing=True, which is reserved for replaying a snapshot that predates
+    a factor. Even then the missing keys are returned, ordered like WEIGHT_KEYS,
+    so the report can name them. Unknown keys, non numeric values and values
+    outside 0..1 are refused in both modes.
     """
     if not isinstance(raw, Mapping):
         raise SnapshotError("candidate " + candidate_id + " has no features object")
@@ -255,7 +261,10 @@ def normalise_features_allow_missing(
                 + " is outside 0..1: " + format(value, "f")
             )
         features[key] = value
+    if missing and not allow_missing:
+        raise MissingFeatureError(missing, candidate_id=candidate_id)
     return features, missing
+
 
 def clamp_score(value: Decimal) -> tuple[Decimal, bool, bool]:
     """Clamp a raw score to [0, 1] and round half up to six decimals.

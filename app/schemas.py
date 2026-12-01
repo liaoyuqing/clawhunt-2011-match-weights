@@ -82,6 +82,16 @@ class RunOut(BaseModel):
     items: list[RunItemOut]
 
 
+class ReplayIn(BaseModel):
+    """Optional body of POST /runs/{id}/replay.
+
+    allow_missing_features is the explicit escape hatch for a snapshot that
+    predates a factor; the default is fail closed.
+    """
+
+    allow_missing_features: bool = False
+
+
 class ReplayOut(BaseModel):
     run_id: str
     identical: bool
@@ -93,3 +103,5 @@ class ReplayOut(BaseModel):
     recorded_digest: str
     replayed_digest: str
     mismatches: list[dict[str, str]]
+    relaxed: bool
+    relaxed_keys: list[str]

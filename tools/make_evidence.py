@@ -42,7 +42,7 @@ from app import scoring  # noqa: E402
 from app.audit import build_sink  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.db import make_engine, make_session_factory, normalise_url  # noqa: E402
-from app.errors import ConflictError, NotFoundError, ValidationFailure  # noqa: E402
+from app.errors import ConflictError, MissingFeatureError, NotFoundError, ValidationFailure  # noqa: E402
 from app.models import MatchRun, MatchWeightVersion  # noqa: E402
 from app.replay import replay_run  # noqa: E402
 from app.service import MatchRunService, WeightVersionService  # noqa: E402
@@ -607,10 +607,12 @@ def scenario_replay(engine: Engine, engine_evidence: dict[str, Any]) -> list[str
                 {"id": legacy_id},
             )
 
-    def replay_legacy() -> tuple[Any, ...]:
+    def replay_legacy(allow_missing: bool) -> tuple[Any, ...]:
         session = factory()
         try:
-            result = replay_run(session, legacy_id, ORG, SITE)
+            result = replay_run(
+                session, legacy_id, ORG, SITE, allow_missing_features=allow_missing
+            )
             with engine.connect() as conn:
                 row = conn.execute(
                     text("select input_snapshot, weight_snapshot from match_run where id = :id"),
@@ -618,57 +620,74 @@ def scenario_replay(engine: Engine, engine_evidence: dict[str, Any]) -> list[str
                 ).one()
             scored = scoring.score_snapshot(
                 row.weight_snapshot["weights"], row.weight_snapshot["penalties"],
-                row.input_snapshot,
+                row.input_snapshot, allow_missing_features=allow_missing,
             )
             return result, scored[0]
         finally:
             session.close()
 
+    def refusal() -> str:
+        session = factory()
+        try:
+            replay_run(session, legacy_id, ORG, SITE)
+        except MissingFeatureError as exc:
+            return "refused: MissingFeatureError " + ",".join(exc.missing_keys)
+        finally:
+            session.close()
+        return "accepted (unexpected)"
+
     strip("jsonb_set(elem, '{features}', (elem->'features') - 'semantic')")
-    partial_result, partial = replay_legacy()
+    default_refusal = refusal()
+    partial_result, partial = replay_legacy(True)
     strip("jsonb_set(elem, '{features}', '{}'::jsonb)")
-    all_result, all_missing = replay_legacy()
+    all_result, all_missing = replay_legacy(True)
     with engine.begin() as conn:
         conn.execute(
             text("update match_run set input_snapshot = cast(:snap as jsonb) where id = :id"),
             {"snap": json.dumps(original_snapshot), "id": legacy_id},
         )
-    restored_result, restored = replay_legacy()
+    restored_result, restored = replay_legacy(False)
 
     log.add("")
-    log.add("# legacy snapshots: a missing feature key scores as zero and is reported, never raised")
+    log.add("# legacy snapshots: fail closed by default, zero and report only when allow_missing_features=true")
     log.table(
-        ["snapshot", "replayed", "missing_feature_keys", "raw_score", "identical"],
+        ["snapshot", "allow_missing_features", "replayed", "missing_feature_keys", "raw_score", "relaxed", "identical"],
         [
             [
-                "semantic removed",
-                partial["score_text"],
+                "semantic removed", "false (default)", default_refusal,
+                "semantic", "-", "false", "-",
+            ],
+            [
+                "semantic removed", "true", partial["score_text"],
                 ",".join(partial["factors"]["missing_feature_keys"]),
                 partial["factors"]["raw_score"],
+                "true" if partial_result.relaxed else "false",
                 "false" if not partial_result.identical else "true",
             ],
             [
-                "all six removed",
-                all_missing["score_text"],
+                "all six removed", "true", all_missing["score_text"],
                 ",".join(all_missing["factors"]["missing_feature_keys"]),
                 all_missing["factors"]["raw_score"],
+                "true" if all_result.relaxed else "false",
                 "false" if not all_result.identical else "true",
             ],
             [
-                "original restored",
-                restored["score_text"],
+                "original restored", "false (default)", restored["score_text"],
                 ",".join(restored["factors"]["missing_feature_keys"]) or "(none)",
                 restored["factors"]["raw_score"],
+                "true" if restored_result.relaxed else "false",
                 "true" if restored_result.identical else "false",
             ],
         ],
     )
     log.add("")
-    log.add("# missing key delta: " + partial["score_text"] + " -> " + restored["score_text"])
+    log.add("# missing key delta (relaxed): " + partial["score_text"] + " -> " + restored["score_text"])
     engine_evidence["legacy_missing"] = {
+        "default_refusal": default_refusal,
         "semantic_removed": partial["score_text"],
         "all_removed": all_missing["score_text"],
         "restored": restored["score_text"],
+        "relaxed_keys": list(partial_result.relaxed_keys),
     }
     log.save()
     return log.lines
@@ -881,11 +900,13 @@ def scenario_ac_states(
     legacy = evidence.get("legacy_missing", {})
     row(
         "AC3",
-        "historical snapshot missing the semantic feature still replays",
-        "score=" + str(legacy.get("semantic_removed")) + ", missing=[semantic]",
-        "score=" + str(legacy.get("semantic_removed"))
-        + ", all_missing=" + str(legacy.get("all_removed"))
-        + ", restored=" + str(legacy.get("restored")),
+        "missing feature: refused by default, zeroed only when allow_missing_features=true",
+        "default 422 with missing_feature_keys; relaxed score=" + str(legacy.get("semantic_removed")),
+        str(legacy.get("default_refusal"))
+        + "; relaxed=" + str(legacy.get("semantic_removed"))
+        + " (keys=" + ",".join(legacy.get("relaxed_keys") or []) + ")"
+        + "; all_missing=" + str(legacy.get("all_removed"))
+        + "; restored=" + str(legacy.get("restored")),
         "docs/checks/replay.log",
     )
 

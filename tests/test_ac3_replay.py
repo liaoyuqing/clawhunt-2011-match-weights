@@ -9,10 +9,19 @@ import pytest
 import sqlalchemy as sa
 
 from app import scoring
-from app.errors import ConflictError, NotFoundError
+from app.errors import ConflictError, MissingFeatureError, NotFoundError
 from app.models import MatchRun, MatchRunItem
 from app.replay import replay_run
-from tests.conftest import ORG, SITE, candidates, fresh_replay, make_version
+from tests.conftest import (
+    ORG,
+    SITE,
+    candidates,
+    fresh_replay,
+    headers,
+    make_version,
+)
+
+RUNNER = headers("match.run.execute", "match.run.read")
 
 BATCH_COUNT = 20
 BATCH_SIZE = 12
@@ -263,10 +272,17 @@ def test_a_legacy_snapshot_missing_one_feature_still_replays(session, runs, vers
     run = _legacy_run(runs, versions, session)
     recorded = run.items[0].score_text
     _drop_features(tenant, run.id, "jsonb_set(elem, '{features}', (elem->'features') - 'semantic')")
-    result = fresh_replay(tenant, run.id)
+    with pytest.raises(MissingFeatureError) as default_call:
+        fresh_replay(tenant, run.id)
+    assert default_call.value.missing_keys == ["semantic"]
+    result = fresh_replay(tenant, run.id, allow_missing_features=True)
     assert result.compared == 1
+    assert result.relaxed is True
+    assert result.relaxed_keys == ("semantic",)
     snapshot, weights = _reload_run(tenant, run.id)
-    replayed = scoring.score_snapshot(weights["weights"], weights["penalties"], snapshot)
+    replayed = scoring.score_snapshot(
+        weights["weights"], weights["penalties"], snapshot, allow_missing_features=True
+    )
     expected = (
         Decimal("0.35") * Decimal("0.5")
         + Decimal("0.20") * Decimal("0.4")
@@ -287,10 +303,14 @@ def test_a_legacy_snapshot_missing_one_feature_still_replays(session, runs, vers
 def test_a_legacy_snapshot_missing_every_feature_scores_zero(session, runs, versions, tenant):
     run = _legacy_run(runs, versions, session, code="w-legacy-all")
     _drop_features(tenant, run.id, "jsonb_set(elem, '{features}', '{}'::jsonb)")
-    result = fresh_replay(tenant, run.id)
+    result = fresh_replay(tenant, run.id, allow_missing_features=True)
     assert result.compared == 1
+    assert result.relaxed is True
+    assert result.relaxed_keys == scoring.WEIGHT_KEYS
     snapshot, weights = _reload_run(tenant, run.id)
-    replayed = scoring.score_snapshot(weights["weights"], weights["penalties"], snapshot)
+    replayed = scoring.score_snapshot(
+        weights["weights"], weights["penalties"], snapshot, allow_missing_features=True
+    )
     assert replayed[0]["score_text"] == "0.000000"
     assert replayed[0]["factors"]["missing_feature_keys"] == list(scoring.WEIGHT_KEYS)
     assert Decimal(replayed[0]["factors"]["base"]) == 0
@@ -300,7 +320,9 @@ def test_restoring_the_missing_feature_raises_the_score(session, runs, versions,
     run = _legacy_run(runs, versions, session, code="w-legacy-restore")
     _drop_features(tenant, run.id, "jsonb_set(elem, '{features}', (elem->'features') - 'semantic')")
     snapshot, weights = _reload_run(tenant, run.id)
-    without = scoring.score_snapshot(weights["weights"], weights["penalties"], snapshot)[0]
+    without = scoring.score_snapshot(
+        weights["weights"], weights["penalties"], snapshot, allow_missing_features=True
+    )[0]
     _drop_features(tenant, run.id, "jsonb_set(elem, '{features}', (elem->'features') || '{\"semantic\": \"0.9\"}'::jsonb)")
     snapshot, weights = _reload_run(tenant, run.id)
     with_key = scoring.score_snapshot(weights["weights"], weights["penalties"], snapshot)[0]
@@ -308,3 +330,38 @@ def test_restoring_the_missing_feature_raises_the_score(session, runs, versions,
     assert with_key["factors"]["missing_feature_keys"] == []
     assert Decimal(with_key["score_text"]) > Decimal(without["score_text"])
     assert Decimal(with_key["score_text"]) - Decimal(without["score_text"]) == Decimal("0.180000")
+
+
+def test_missing_features_fail_closed_by_default(session, runs, versions, tenant):
+    run = _legacy_run(runs, versions, session, code="w-legacy-closed")
+    _drop_features(tenant, run.id, "jsonb_set(elem, '{features}', (elem->'features') - 'semantic')")
+    before = _run_count(tenant)
+    with pytest.raises(MissingFeatureError) as caught:
+        fresh_replay(tenant, run.id)
+    assert caught.value.missing_keys == ["semantic"]
+    assert caught.value.details["missing_feature_keys"] == ["semantic"]
+    assert _run_count(tenant) == before
+
+
+def test_the_api_fails_closed_and_relaxes_only_on_demand(session, runs, versions, tenant, client):
+    run = _legacy_run(runs, versions, session, code="w-legacy-api")
+    _drop_features(tenant, run.id, "jsonb_set(elem, '{features}', '{}'::jsonb)")
+    url = "/api/match/runs/" + str(run.id) + "/replay"
+    refused = client.post(url, headers=RUNNER)
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["details"]["missing_feature_keys"] == list(scoring.WEIGHT_KEYS)
+    relaxed = client.post(url, json={"allow_missing_features": True}, headers=RUNNER)
+    assert relaxed.status_code == 200, relaxed.text
+    body = relaxed.json()
+    assert body["relaxed"] is True
+    assert body["relaxed_keys"] == list(scoring.WEIGHT_KEYS)
+    snapshot, weights = _reload_run(tenant, run.id)
+    scored = scoring.score_snapshot(
+        weights["weights"], weights["penalties"], snapshot, allow_missing_features=True
+    )
+    assert scored[0]["score_text"] == "0.000000"
+
+
+def _run_count(tenant):
+    with tenant.engine.connect() as conn:
+        return conn.execute(sa.text("select count(*) from match_run")).scalar_one()

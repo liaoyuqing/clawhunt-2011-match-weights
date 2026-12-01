@@ -39,6 +39,8 @@ class ReplayResult:
     recorded_digest: str
     replayed_digest: str
     mismatches: tuple[Mismatch, ...]
+    relaxed: bool
+    relaxed_keys: tuple[str, ...]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -60,6 +62,8 @@ class ReplayResult:
                 }
                 for item in self.mismatches
             ],
+            "relaxed": self.relaxed,
+            "relaxed_keys": list(self.relaxed_keys),
         }
 
 
@@ -102,8 +106,20 @@ def _compare(
     return tuple(mismatches)
 
 
-def replay_run(session: Session, run_id: uuid.UUID | str, org_id: str, site_id: str) -> ReplayResult:
-    """Recompute one stored run from its own snapshot and compare the outcome."""
+def replay_run(
+    session: Session,
+    run_id: uuid.UUID | str,
+    org_id: str,
+    site_id: str,
+    allow_missing_features: bool = False,
+) -> ReplayResult:
+    """Recompute one stored run from its own snapshot and compare the outcome.
+
+    A snapshot that lacks a feature key fails closed (MissingFeatureError -> 422)
+    because that means the stored data drifted; passing allow_missing_features=True
+    is the explicit, opt in relaxation for snapshots that predate a factor, and
+    the returned report names the keys it zeroed in relaxed_keys.
+    """
     try:
         key = run_id if isinstance(run_id, uuid.UUID) else uuid.UUID(str(run_id))
     except (TypeError, ValueError) as exc:
@@ -135,9 +151,16 @@ def replay_run(session: Session, run_id: uuid.UUID | str, org_id: str, site_id: 
     penalties = run.weight_snapshot.get("penalties")
     if not isinstance(weights, dict) or not isinstance(penalties, dict):
         raise ConflictError("run snapshot is missing its weight bundle", run_id=str(run_id))
-    replayed = scoring.score_snapshot(weights, penalties, run.input_snapshot)
+    replayed = scoring.score_snapshot(
+        weights, penalties, run.input_snapshot,
+        allow_missing_features=allow_missing_features,
+    )
     recorded = _recorded_rows(run)
     mismatches = _compare(recorded, replayed)
+    zeroed: set[str] = set()
+    for item in replayed:
+        zeroed.update(item["factors"].get("missing_feature_keys", []))
+    relaxed_keys = tuple(key for key in scoring.WEIGHT_KEYS if key in zeroed)
     return ReplayResult(
         run_id=str(run.id),
         identical=not mismatches and len(recorded) == len(replayed),
@@ -149,4 +172,6 @@ def replay_run(session: Session, run_id: uuid.UUID | str, org_id: str, site_id: 
         recorded_digest=scoring.result_digest(recorded),
         replayed_digest=scoring.result_digest(replayed),
         mismatches=mismatches,
+        relaxed=bool(allow_missing_features),
+        relaxed_keys=relaxed_keys,
     )

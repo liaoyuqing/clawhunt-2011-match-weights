@@ -7,7 +7,7 @@ the replay tooling.
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 
 class ServiceError(Exception):
@@ -53,3 +53,24 @@ class ValidationFailure(ServiceError):
 
     status_code = 422
     code = "invalid_configuration"
+
+
+class MissingFeatureError(ValidationFailure):
+    """A snapshot lacks one or more feature keys.
+
+    Fail closed by default: a missing key means the stored data drifted or was
+    corrupted, and scoring it as zero would quietly change what the historical
+    recommendation means. Callers that knowingly replay an older snapshot pass
+    allow_missing_features=true, and that relaxation is reported in the result.
+    """
+
+    code = "missing_feature_keys"
+
+    def __init__(self, missing_keys: Sequence[str], **details: Any) -> None:
+        ordered = [str(key) for key in missing_keys]
+        super().__init__(
+            "snapshot is missing feature key(s): " + ", ".join(ordered),
+            missing_feature_keys=ordered,
+            **details,
+        )
+        self.missing_keys = ordered

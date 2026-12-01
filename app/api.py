@@ -19,6 +19,7 @@ from .models import MatchRun, MatchWeightVersion
 from .replay import replay_run
 from .schemas import (
     ActivationOut,
+    ReplayIn,
     ReplayOut,
     RunCreate,
     RunOut,
@@ -287,9 +288,14 @@ def get_run(
 def replay(
     run_id: str,
     request: Request,
+    payload: ReplayIn | None = None,
     session: Session = Depends(db_session),
     caller: Principal = Depends(principal),
 ) -> dict[str, Any]:
     require(caller, config.RUN_READ_PERMISSION)
-    result = replay_run(session, run_id, caller.org_id, caller.site_id)
+    allow_missing = bool(payload and payload.allow_missing_features)
+    result = replay_run(
+        session, run_id, caller.org_id, caller.site_id,
+        allow_missing_features=allow_missing,
+    )
     return result.to_dict()

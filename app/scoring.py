@@ -122,6 +122,7 @@ def score_candidate(
     weights: Mapping[str, Decimal],
     penalties: Mapping[str, Any],
     candidate: Mapping[str, Any],
+    allow_missing_features: bool = False,
 ) -> tuple[Decimal, dict[str, Any]]:
     """Score one candidate and return the score plus its audit friendly breakdown.
 
@@ -133,7 +134,7 @@ def score_candidate(
     if not candidate_id:
         raise SnapshotError("candidate without candidate_id")
     features, missing_keys = normalise_features_allow_missing(
-        candidate.get("features"), candidate_id
+        candidate.get("features"), candidate_id, allow_missing=allow_missing_features
     )
     base = ZERO
     contributions: dict[str, str] = {}
@@ -211,6 +212,7 @@ def score_snapshot(
     weights_json: Mapping[str, Any],
     penalties_json: Mapping[str, Any],
     snapshot: Mapping[str, Any],
+    allow_missing_features: bool = False,
 ) -> list[dict[str, Any]]:
     """Score a frozen snapshot; the single code path used by runs and replays."""
     weights = normalise_weights(weights_json)
@@ -220,7 +222,9 @@ def score_snapshot(
         raise SnapshotError("snapshot.candidates must be a list")
     scored: list[dict[str, Any]] = []
     for candidate in candidates:
-        score, factors = score_candidate(weights, penalties, candidate)
+        score, factors = score_candidate(
+            weights, penalties, candidate, allow_missing_features=allow_missing_features
+        )
         scored.append(
             {
                 "candidate_id": candidate["candidate_id"],
