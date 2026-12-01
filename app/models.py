@@ -41,6 +41,12 @@ UNIQUE_CODE_CONSTRAINT = "uq_match_weight_version_code"
 ONE_ACTIVE_INDEX = "uq_match_weight_version_one_active"
 ONE_ACTIVE_PREDICATE = "status = 'active'"
 
+#: The two JSONB payloads are validated key by key in app/validation.py (422) and,
+#: as a last line of defence for writers that bypass the service, must at least be
+#: objects here: a list or a scalar can never carry the six weight keys.
+WEIGHTS_OBJECT_CHECK = "ck_match_weight_version_weights_object"
+PENALTIES_OBJECT_CHECK = "ck_match_weight_version_penalties_object"
+
 
 class Base(DeclarativeBase):
     """Declarative base; Alembic diffs against Base.metadata."""
@@ -92,6 +98,8 @@ class MatchWeightVersion(PlatformColumns, Base):
             name="ck_match_weight_version_status",
         ),
         CheckConstraint("length(btrim(code)) > 0", name="ck_match_weight_version_code_not_blank"),
+        CheckConstraint("jsonb_typeof(weights) = 'object'", name=WEIGHTS_OBJECT_CHECK),
+        CheckConstraint("jsonb_typeof(penalties) = 'object'", name=PENALTIES_OBJECT_CHECK),
         Index(
             ONE_ACTIVE_INDEX,
             "org_id",

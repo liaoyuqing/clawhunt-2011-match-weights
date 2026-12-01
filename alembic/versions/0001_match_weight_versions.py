@@ -51,6 +51,14 @@ def upgrade() -> None:
         sa.Column("note", sa.Text(), nullable=True),
         sa.CheckConstraint(STATUS_CHECK, name="ck_match_weight_version_status"),
         sa.CheckConstraint("length(btrim(code)) > 0", name="ck_match_weight_version_code_not_blank"),
+        sa.CheckConstraint(
+            "jsonb_typeof(weights) = 'object'",
+            name="ck_match_weight_version_weights_object",
+        ),
+        sa.CheckConstraint(
+            "jsonb_typeof(penalties) = 'object'",
+            name="ck_match_weight_version_penalties_object",
+        ),
         sa.UniqueConstraint("org_id", "site_id", "code", name="uq_match_weight_version_code"),
     )
     # AC1 at the storage layer: one active row per tenant, drafts unlimited.

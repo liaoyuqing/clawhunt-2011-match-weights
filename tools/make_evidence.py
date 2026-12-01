@@ -335,6 +335,151 @@ def scenario_weights(engine: Engine) -> list[str]:
     log.add("")
     log.add("# accepted: " + str(accepted) + ", rejected: " + str(rejected))
     log.add("# active rows after the table: " + str(active_count(engine)))
+
+    # --- penalty parameter validation -------------------------------------
+    log.add("")
+    log.add("# penalty parameters: rate and cap are bounded to 0..1, counts are integers")
+    truncate_all(engine)
+    penalty_cases: list[tuple[str, dict[str, Any]]] = []
+    for label, block, field, value in [
+        ("exposure.rate -0.01 (rejected)", "exposure", "rate", "-0.01"),
+        ("exposure.rate 1.50 (rejected)", "exposure", "rate", "1.50"),
+        ("exposure.cap 2.00 (rejected)", "exposure", "cap", "2.00"),
+        ("recent_reject.rate -1 (rejected)", "recent_reject", "rate", -1),
+        ("recent_reject.cap 1.5 (rejected)", "recent_reject", "cap", "1.5"),
+        ("exposure.threshold '3' (rejected)", "exposure", "threshold", "3"),
+        ("recent_reject.window_days 0 (rejected)", "recent_reject", "window_days", 0),
+    ]:
+        payload = scoring.default_penalties()
+        payload[block][field] = value
+        penalty_cases.append((label, payload))
+    unknown_key = scoring.default_penalties()
+    unknown_key["exposure"]["window"] = 3
+    penalty_cases.append(("unknown key exposure.window (rejected)", unknown_key))
+    unknown_block = scoring.default_penalties()
+    unknown_block["decay"] = {"rate": "0.01"}
+    penalty_cases.append(("unknown block decay (rejected)", unknown_block))
+    accepted_penalty = scoring.default_penalties()
+    accepted_penalty["exposure"]["rate"] = "0.0195"
+    accepted_penalty["recent_reject"]["cap"] = "0.2005"
+    penalty_cases.append(("rate 0.0195 / cap 0.2005 (accepted)", accepted_penalty))
+
+    rows = []
+    for index, (label, payload) in enumerate(penalty_cases):
+        session = factory()
+        service = WeightVersionService(session, settings=Settings())
+        try:
+            row = service.create_draft(
+                org_id=ORG, site_id=SITE, actor=ACTOR, code="pv%02d" % (index + 1), penalties=payload
+            )
+            session.commit()
+            rows.append([label, "accepted", "status=" + row.status])
+        except ValidationFailure as exc:
+            session.rollback()
+            rows.append([label, "rejected 422", str(exc).split(chr(10))[0]])
+        finally:
+            session.close()
+    log.table(["case", "verdict", "detail"], rows)
+
+    # --- feature validation ----------------------------------------------
+    log.add("")
+    log.add("# candidate features: six keys, each inside 0..1, no NaN or infinity")
+    truncate_all(engine)
+    session = factory()
+    rows = []
+    try:
+        service = WeightVersionService(session, settings=Settings())
+        runs = MatchRunService(session, settings=Settings())
+        version = service.create_draft(org_id=ORG, site_id=SITE, actor=ACTOR, code="wv-feature")
+        service.activate(version_id=version.id, org_id=ORG, site_id=SITE, actor=ACTOR)
+        session.commit()
+        for label, key, value in [
+            ("semantic nan (rejected)", "semantic", "nan"),
+            ("market_geo 1.7 (rejected)", "market_geo", "1.7"),
+            ("activity -0.2 (rejected)", "activity", "-0.2"),
+            ("supply_demand 'high' (rejected)", "supply_demand", "high"),
+        ]:
+            candidate = candidates(11, 1)[0]
+            candidate["features"][key] = value
+            try:
+                runs.create_run(
+                    org_id=ORG, site_id=SITE, actor=ACTOR,
+                    request={"demand_id": "demand-feature"},
+                    candidates=[candidate],
+                )
+                session.commit()
+                rows.append([label, "accepted", "-"])
+            except ValidationFailure as exc:
+                session.rollback()
+                rows.append([label, "rejected 422", str(exc).split(chr(10))[0]])
+        candidate = candidates(11, 1)[0]
+        candidate["candidate_id"] = "cand-11-99"
+        candidate["features"] = {key: "0.5000" for key in scoring.WEIGHT_KEYS}
+        run = runs.create_run(
+            org_id=ORG, site_id=SITE, actor=ACTOR,
+            request={"demand_id": "demand-feature-ok"}, candidates=[candidate],
+        )
+        session.commit()
+        rows.append(["all six features 0.5000 (accepted)", "accepted", "score=" + run.items[0].score_text])
+    finally:
+        session.close()
+    log.table(["case", "verdict", "detail"], rows)
+
+    # --- score bounds -----------------------------------------------------
+    log.add("")
+    log.add("# score bounds: the clamp is reachable from both sides and recorded in factors")
+    truncate_all(engine)
+    rows = []
+    bounds: list[tuple[str, dict[str, str] | None, dict[str, Any] | None, dict[str, str], int, int]] = [
+        (
+            "penalty drives the raw score below 0",
+            None,
+            {"exposure": {"enabled": True, "threshold": 0, "rate": "1.0", "cap": "1.0"},
+             "recent_reject": {"enabled": True, "window_days": 14, "rate": "0.050", "cap": "0.200"}},
+            {key: "0.0" for key in scoring.WEIGHT_KEYS},
+            5,
+            0,
+        ),
+        (
+            "weights 1.001 with every feature at 1.0",
+            weights_with(supply_demand="0.351"),
+            {"exposure": {"enabled": False, "threshold": 3, "rate": "0.020", "cap": "0.100"},
+             "recent_reject": {"enabled": False, "window_days": 14, "rate": "0.050", "cap": "0.200"}},
+            {key: "1.0" for key in scoring.WEIGHT_KEYS},
+            0,
+            0,
+        ),
+    ]
+    for label, weights, penalties, features, exposure, rejects in bounds:
+        session = factory()
+        try:
+            service = WeightVersionService(session, settings=Settings())
+            runs = MatchRunService(session, settings=Settings())
+            version = service.create_draft(
+                org_id=ORG, site_id=SITE, actor=ACTOR, code="wb-%d" % exposure, weights=weights,
+                penalties=penalties,
+            )
+            service.activate(version_id=version.id, org_id=ORG, site_id=SITE, actor=ACTOR)
+            run = runs.create_run(
+                org_id=ORG, site_id=SITE, actor=ACTOR, request={"demand_id": "demand-bound"},
+                candidates=[{
+                    "candidate_id": "cand-bound", "features": features,
+                    "exposure_count": exposure, "recent_reject_count": rejects,
+                }],
+            )
+            session.commit()
+            item = run.items[0]
+            rows.append([
+                label,
+                item.score_text,
+                item.factors["raw_score"],
+                "floored=" + str(item.factors["floored_at_zero"])
+                + ", capped=" + str(item.factors["capped_at_one"]),
+            ])
+        finally:
+            session.close()
+    log.table(["case", "score", "raw_score", "bounds"], rows)
+
     log.save()
     return log.lines
 

@@ -39,7 +39,7 @@ python -m pytest -p no:asyncio -o addopts= -q
 
 | 表 | 用途 | 关键约束 |
 | --- | --- | --- |
-| `match_weight_version` | 权重版本：`code`、`weights` JSONB、`penalties` JSONB、`status`（draft/active/retired）、`activated_at`、`activated_by`、`note` | `unique (org_id, site_id, code)`；`check status in ('draft','active','retired')`；部分唯一索引 `uq_match_weight_version_one_active` |
+| `match_weight_version` | 权重版本：`code`、`weights` JSONB、`penalties` JSONB、`status`（draft/active/retired）、`activated_at`、`activated_by`、`note` | `unique (org_id, site_id, code)`；`check status in ('draft','active','retired')`；`check jsonb_typeof(weights/penalties) = 'object'`；部分唯一索引 `uq_match_weight_version_one_active` |
 | `match_run` | 一次推荐：`weight_version_id`、`algo_version`、`weight_snapshot` JSONB、`input_snapshot` JSONB、`request_key`、`candidate_count` | `weight_version_id` 外键 `ON DELETE RESTRICT`（有历史推荐引用的版本不允许物理删除） |
 | `match_run_item` | 推荐明细：`run_id`、`candidate_id`、`position`、`score NUMERIC(12,6)`、`score_text`、`factors` JSONB | `unique (run_id, candidate_id)`、`unique (run_id, position)` |
 | `audit_log` | 审计：`event`、`actor_id`、`target_type/target_id`、`before`/`after` JSONB、`request_id`、`occurred_at` | 只追加 |
@@ -67,7 +67,9 @@ CREATE UNIQUE INDEX uq_match_weight_version_one_active
 | `activity` | 活跃与响应 | 0.10 |
 | `historical` | 历史成效 | 0.05 |
 
-规则：六个键必须齐全，不允许未知键，取值 `[0,1]`，**合计与 1 的绝对误差 ≤ 0.001**（`MATCH_WEIGHT_SUM_TOLERANCE` 可调，默认 `0.001`）才允许激活，否则 422 并在 `details` 里回带 `weights_sum` 与 `tolerance` 两个具体数字。校验发生在创建、修改、激活三处，但**激活是最后一道闸**：草稿可以保存成不合规的中间态用于评审，激活时一定拦。
+规则：六个键必须**恰好**齐全（少一个、多一个都 422），每个值必须能解析成十进制数（布尔、字符串 `high`、NaN、Inf 都拒），取值 `[0,1]`；**合计与 1 的绝对误差 ≤ 0.001**（`MATCH_WEIGHT_SUM_TOLERANCE` 可调，默认 `0.001`）才允许激活，否则 422 并在 `details` 里回带 `weights_sum` 与 `tolerance` 两个具体数字。求和全程用 `Decimal`（`Decimal(repr(float))` 保留字面量），**不做 float 累加**，因此 0.35+0.20+0.20+0.10+0.10+0.05 严格等于 1.000，不会出现 0.9999999 这类漂移。校验发生在创建、修改、激活三处，但**激活是最后一道闸**：草稿可以保存成不合规的中间态用于评审，激活时一定拦。
+
+库层还有一道兜底：`weights` 与 `penalties` 两列各带一条 `CHECK (jsonb_typeof(col) = 'object')`（`ck_match_weight_version_weights_object` / `ck_match_weight_version_penalties_object`），绕过 API 直接写 SQL 也写不进数组或标量。键级的严格性由服务层保证，因为库里要允许评审用的空对象草稿。
 
 惩罚项两个，默认参数如下（都可按版本覆盖）：
 
@@ -76,16 +78,21 @@ CREATE UNIQUE INDEX uq_match_weight_version_one_active
  "recent_reject": {"enabled": true, "window_days": 14, "rate": "0.050", "cap": "0.200"}}
 ```
 
+惩罚参数同样严格：`rate` 与 `cap` 必须落在 `[0,1]`（负数、1.5、2.0 都 422），`enabled` 必须是布尔，`threshold` 必须是非负整数、`window_days` 必须是正整数（`"3"` 这种字符串也拒）；未知块（`decay`）、未知键（`exposure.window`）一律拒绝并在消息里点名。上限是硬性的，所以「rate × 计数」永远不会超过 cap，叠加两项惩罚后原始分有下界 -`cap_e + cap_r`，再由下面的钳制收进 `[0,1]`。
+
 打分公式（全部十进制，最后一步定点到 6 位小数、四舍五入）：
 
 ```
-base   = Σ weight[i] * feature[i]                       # 六项加权和
+base   = Σ weight[i] * feature[i]                       # 六项加权和，Decimal
 penalty_exposure = min(rate_e * max(0, exposure_count - threshold), cap_e)
 penalty_reject   = min(rate_r * recent_reject_count, cap_r)
-score  = round6(max(0, base - penalty_exposure - penalty_reject))
+raw    = base - penalty_exposure - penalty_reject
+score  = round_half_up(min(1, max(0, raw)), 6)          # 双向钳制 + 定点 6 位
 ```
 
-单条明细的 `factors` 里保留了 `base`、六项 `contributions`、两项惩罚值、是否被 0 截断，以及算法版本号，客服可以直接回答「这个候选为什么排第三」。
+候选特征进入打分前逐个校验：六个键齐全、`[0,1]`、非 NaN/Inf，越界直接 422（**不静默记 0**，理由是不让上游脏数据被一张漂亮的推荐列表掩盖），消息形如 `candidate cand-11-01 feature market_geo is outside 0..1: 1.7`。两个钳制边界都真实可达并会被记录：极端惩罚把原始分压到负数时输出 `0.000000` 且 `floored_at_zero: true`；权重和取容差上界 1.001 且六项特征全为 1.0 时输出 `1.000000` 且 `capped_at_one: true`。
+
+单条明细的 `factors` 里保留了 `base`、六项 `contributions`、两项惩罚值、`raw_score`（钳制前的值）、`floored_at_zero`、`capped_at_one`，以及算法版本号，客服可以直接回答「这个候选为什么排第三」。
 
 ## 5. 接口
 
@@ -163,6 +170,7 @@ score  = round6(max(0, base - penalty_exposure - penalty_reject))
 ```
 app/
   models.py    四张表与全部约束（部分唯一索引、外键、唯一键）
+  validation.py 输入校验唯一源：六键权重、0..1 区间、Decimal 求和、惩罚参数、特征向量、得分钳制
   scoring.py   打分内核：十进制权重、惩罚、快照规范化、digest；run 与 replay 共用
   service.py   WeightVersionService / MatchRunService（草稿、激活、软删、执行）
   replay.py    replay_run：只读重算 + 逐条比对
@@ -182,3 +190,4 @@ docs/checks/  迁移、复现、并发、权重校验与 AC 状态证据
 - `replay` 只支持同一 `algo_version` 内的重算；跨算法版本的历史需要保留旧版内核（当前按 409 拒绝，不做静默降级）。
 - 权重版本的「克隆成新草稿」接口不在本单范围，当前用 POST 新建 + 手工填参数达成。
 - 列表接口未做游标分页，按 `limit`/`offset`，量级（百级版本）足够。
+- 库层只对 `weights`/`penalties` 做 `jsonb_typeof = 'object'` 这一级约束：六键形状的 CHECK 会让评审用的空对象草稿写不进去，键级严格性由 `app/validation.py` 统一保证。
