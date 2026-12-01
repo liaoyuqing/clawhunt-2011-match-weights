@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "match-weights"
+version = "1.0.0"
+description = "Versioned match weights and replayable match runs"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi==0.115.6",
+    "uvicorn==0.32.1",
+    "SQLAlchemy==2.0.36",
+    "psycopg[binary]==3.2.3",
+    "alembic==1.13.3",
+    "pydantic==2.9.2",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
